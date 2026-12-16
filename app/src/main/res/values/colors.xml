@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_dark">#0F0F0F</color>
+    <color name="surface_dark">#1E1E1E</color>
+    <color name="accent_red">#E53935</color>
+    <color name="accent_red_dark">#B71C1C</color>
+    <color name="text_white">#FFFFFF</color>
+    <color name="text_muted">#BDBDBD</color>
+    <color name="dot_green">#4CAF50</color>
+    <color name="dot_yellow">#FFC107</color>
+    <color name="dot_orange">#FF7043</color>
+    <color name="dot_gray">#9E9E9E</color>
+</resources>
