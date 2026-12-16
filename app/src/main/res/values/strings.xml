@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BanglaTube Voice</string>
+    <string name="pill_reader_on">বাংলা চালু</string>
+    <string name="pill_reader_off">বাংলা বন্ধ</string>
+    <string name="notif_channel_name">BanglaTube Voice প্লেব্যাক</string>
+    <string name="notif_title">BanglaTube Voice চালু আছে</string>
+    <string name="notif_text">ইউটিউব ভিডিও ও বাংলা ভয়েস ব্যাকগ্রাউন্ডে চলছে</string>
+</resources>
