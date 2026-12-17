@@ -43,6 +43,10 @@ class PrefsStore(context: Context) {
         get() = sp.getFloat("gap_restore_sec", 1.8f).coerceIn(0.5f, 4.0f)
         set(v) = sp.edit().putFloat("gap_restore_sec", v.coerceIn(0.5f, 4.0f)).apply()
 
+    var ytCcFontSize: Int
+        get() = sp.getInt("yt_cc_font_size", 9).coerceIn(7, 18)
+        set(v) = sp.edit().putInt("yt_cc_font_size", v.coerceIn(7, 18)).apply()
+
     var autoSlowEnabled: Boolean
         get() = sp.getBoolean("auto_slow", true)
         set(v) = sp.edit().putBoolean("auto_slow", v).apply()
