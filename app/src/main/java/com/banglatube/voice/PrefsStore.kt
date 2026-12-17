@@ -5,23 +5,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 data class BookmarkItem(val title: String, val url: String)
-data class VoiceOption(val id: String, val label: String)
 
 class PrefsStore(context: Context) {
     private val sp = context.getSharedPreferences("banglatube_voice_prefs", Context.MODE_PRIVATE)
 
     companion object {
-        const val ENGINE_AUTO = "auto"
-        const val ENGINE_EDGE = "edge"
-        const val ENGINE_GOOGLE = "google"
-
-        val VOICE_OPTIONS = listOf(
-            VoiceOption("bn-IN-TanishaaNeural", "পশ্চিমবঙ্গ নারী (তানিশা)"),
-            VoiceOption("bn-IN-BashkarNeural", "পশ্চিমবঙ্গ পুরুষ (ভাস্কর)"),
-            VoiceOption("bn-BD-NabanitaNeural", "বাংলাদেশ নারী (নবনীতা)"),
-            VoiceOption("bn-BD-PradeepNeural", "বাংলাদেশ পুরুষ (প্রদীপ)")
-        )
-
         private val DEFAULT_CUSTOM_WORDS = linkedMapOf(
             "Grock" to "গ্রক",
             "Grok" to "গ্রক",
@@ -35,13 +23,9 @@ class PrefsStore(context: Context) {
         get() = sp.getBoolean("reader_enabled", true)
         set(v) = sp.edit().putBoolean("reader_enabled", v).apply()
 
-    var engineMode: String
-        get() = sp.getString("engine_mode", ENGINE_AUTO) ?: ENGINE_AUTO
-        set(v) = sp.edit().putString("engine_mode", v).apply()
-
-    var voiceId: String
-        get() = sp.getString("voice_id", VOICE_OPTIONS[0].id) ?: VOICE_OPTIONS[0].id
-        set(v) = sp.edit().putString("voice_id", v).apply()
+    var voiceName: String
+        get() = sp.getString("google_voice_name", "") ?: ""
+        set(v) = sp.edit().putString("google_voice_name", v).apply()
 
     var baseSpeed: Float
         get() = sp.getFloat("base_speed", 1.0f).coerceIn(0.85f, 1.35f)
