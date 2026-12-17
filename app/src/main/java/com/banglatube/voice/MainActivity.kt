@@ -12,6 +12,10 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -67,6 +71,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     @Volatile private var currentPageTitle: String = "YouTube"
     @Volatile private var currentPageUrl: String = HOME_URL
     private var manualSrtLoadedForVideo: String = ""
+    private var isExiting: Boolean = false
 
     private val urlExtractRe = Regex("https?://[^\\s]+")
 
@@ -76,6 +81,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
         prefs = PrefsStore(this)
         coordinator = AudioCoordinator(this, prefs, this)
+        PlaybackKeepAliveService.onExitRequested = { exitAppCompletely() }
 
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -290,7 +296,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "  window.__btvLoadedVid = '';\n" +
             "  window.__btvDesiredVol = 1.0;\n" +
             "  window.__btvDesiredRate = 1.0;\n" +
+            "  window.__btvVolAnim = null;\n" +
             "  window.__btvFetching = false;\n" +
+            "  window.__btvTracksByVid = {};\n" +
             "  try {\n" +
             "    var hdDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');\n" +
             "    var vsDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');\n" +
@@ -305,98 +313,179 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "      return u.searchParams.get('v') || '';\n" +
             "    } catch(e){ return ''; }\n" +
             "  }\n" +
-            "  function ensureBanglaUrl(rawUrl){\n" +
+            "  function buildSubUrl(rawUrl, fmt){\n" +
             "    try {\n" +
             "      var u = new URL(rawUrl, location.origin);\n" +
             "      var lang = (u.searchParams.get('lang') || '').toLowerCase();\n" +
-            "      if (lang.indexOf('bn') !== 0) { u.searchParams.set('tlang', 'bn'); }\n" +
-            "      u.searchParams.set('fmt', 'json3');\n" +
+            "      if (lang.indexOf('bn') === 0) { u.searchParams.delete('tlang'); }\n" +
+            "      else { u.searchParams.set('tlang', 'bn'); }\n" +
+            "      if (fmt) { u.searchParams.set('fmt', fmt); } else { u.searchParams.delete('fmt'); }\n" +
+            "      u.searchParams.set('__btv', '1');\n" +
             "      return u.toString();\n" +
             "    } catch(e){ return rawUrl; }\n" +
             "  }\n" +
             "  function pickBestTrack(tracks){\n" +
             "    if (!tracks || !tracks.length) return null;\n" +
             "    var bnManual = tracks.find(function(t){ return (t.languageCode||'').indexOf('bn') === 0 && t.kind !== 'asr'; });\n" +
-            "    if (bnManual) return { url: bnManual.baseUrl, needTrans: false, label: 'বাংলা' };\n" +
+            "    if (bnManual) return { url: bnManual.baseUrl, label: 'বাংলা' };\n" +
             "    var bnAsr = tracks.find(function(t){ return (t.languageCode||'').indexOf('bn') === 0; });\n" +
-            "    if (bnAsr) return { url: bnAsr.baseUrl, needTrans: false, label: 'বাংলা অটো' };\n" +
+            "    if (bnAsr) return { url: bnAsr.baseUrl, label: 'বাংলা অটো' };\n" +
             "    var enManual = tracks.find(function(t){ return (t.languageCode||'').indexOf('en') === 0 && t.kind !== 'asr'; });\n" +
-            "    if (enManual) return { url: enManual.baseUrl, needTrans: true, label: 'অনুবাদ (EN->BN)' };\n" +
+            "    if (enManual) return { url: enManual.baseUrl, label: 'অনুবাদ (EN->BN)' };\n" +
             "    var anyManual = tracks.find(function(t){ return t.kind !== 'asr'; });\n" +
-            "    if (anyManual) return { url: anyManual.baseUrl, needTrans: true, label: 'অনুবাদ (BN)' };\n" +
+            "    if (anyManual) return { url: anyManual.baseUrl, label: 'অনুবাদ (BN)' };\n" +
             "    var enAsr = tracks.find(function(t){ return (t.languageCode||'').indexOf('en') === 0; });\n" +
             "    var chosen = enAsr || tracks[0];\n" +
-            "    return { url: chosen.baseUrl, needTrans: true, label: 'অটো-অনুবাদ (BN)' };\n" +
+            "    return { url: chosen.baseUrl, label: 'অটো-অনুবাদ (BN)' };\n" +
             "  }\n" +
             "  function sendPayload(vid, text, label){\n" +
             "    if (!text || text.length < 20) return false;\n" +
-            "    var fmt = text.trim().charAt(0) === '{' ? 'json3' : 'xml';\n" +
+            "    var trimmed = text.trim();\n" +
+            "    if (trimmed.indexOf('<html') === 0 || trimmed.indexOf('<!DOCTYPE') === 0) return false;\n" +
+            "    var fmt = trimmed.charAt(0) === '{' ? 'json3' : 'xml';\n" +
             "    window.__btvLoadedVid = vid;\n" +
             "    AndroidBridge.onSubtitlesLoaded(vid, fmt, text, label || 'বাংলা');\n" +
             "    return true;\n" +
             "  }\n" +
-            "  var origFetch = window.fetch;\n" +
-            "  window.fetch = function(input, init){\n" +
-            "    var urlStr = (typeof input === 'string') ? input : (input && input.url ? input.url : '');\n" +
-            "    if (urlStr && urlStr.indexOf('/api/timedtext') !== -1 && urlStr.indexOf('__btv=1') === -1) {\n" +
-            "      var vidNow = getVid();\n" +
-            "      if (vidNow && window.__btvLoadedVid !== vidNow) {\n" +
-            "        var bnUrl = ensureBanglaUrl(urlStr) + '&__btv=1';\n" +
-            "        origFetch.call(window, bnUrl, { credentials: 'include' }).then(function(r){ return r.text(); }).then(function(txt){\n" +
-            "          if (!sendPayload(vidNow, txt, 'লাইভ-ট্র্যাক')) {\n" +
-            "            origFetch.call(window, urlStr + '&__btv=1', { credentials: 'include' }).then(function(r2){ return r2.text(); }).then(function(t2){ sendPayload(vidNow, t2, 'মূল-ট্র্যাক'); }).catch(function(){});\n" +
-            "          }\n" +
-            "        }).catch(function(){});\n" +
+            "  function extractTracksFromObj(pr){\n" +
+            "    try { return pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer && pr.captions.playerCaptionsTracklistRenderer.captionTracks || null; } catch(e){ return null; }\n" +
+            "  }\n" +
+            "  function extractTracksFromHtml(html){\n" +
+            "    var marker = '\"captionTracks\":[';\n" +
+            "    if (html.indexOf(marker) === -1 && html.indexOf('captionTracks') !== -1) {\n" +
+            "      html = html.replace(/\\\\x([0-9a-fA-F]{2})/g, function(_, h){ return String.fromCharCode(parseInt(h, 16)); });\n" +
+            "    }\n" +
+            "    var pos = html.indexOf(marker);\n" +
+            "    if (pos === -1) return null;\n" +
+            "    var start = pos + marker.length - 1;\n" +
+            "    var depth = 0, end = -1, inStr = false, esc = false;\n" +
+            "    for (var i = start; i < html.length && i < start + 90000; i++) {\n" +
+            "      var ch = html.charAt(i);\n" +
+            "      if (inStr) {\n" +
+            "        if (esc) { esc = false; }\n" +
+            "        else if (ch === '\\\\') { esc = true; }\n" +
+            "        else if (ch === '\"') { inStr = false; }\n" +
+            "      } else {\n" +
+            "        if (ch === '\"') { inStr = true; }\n" +
+            "        else if (ch === '[') { depth++; }\n" +
+            "        else if (ch === ']') { depth--; if (depth === 0) { end = i + 1; break; } }\n" +
             "      }\n" +
             "    }\n" +
-            "    return origFetch.apply(this, arguments);\n" +
+            "    if (end === -1) return null;\n" +
+            "    try { return JSON.parse(html.substring(start, end)); } catch(e){ return null; }\n" +
+            "  }\n" +
+            "  var origFetch = window.fetch;\n" +
+            "  function fetchFromTracks(vid, tracks){\n" +
+            "    var best = pickBestTrack(tracks);\n" +
+            "    if (!best || !best.url) return Promise.resolve(false);\n" +
+            "    var u1 = buildSubUrl(best.url, 'json3');\n" +
+            "    return origFetch.call(window, u1, { credentials: 'include' })\n" +
+            "      .then(function(r){ return r.text(); })\n" +
+            "      .then(function(txt){\n" +
+            "        if (sendPayload(vid, txt, best.label)) return true;\n" +
+            "        var u2 = buildSubUrl(best.url, 'srv3');\n" +
+            "        return origFetch.call(window, u2, { credentials: 'include' })\n" +
+            "          .then(function(r2){ return r2.text(); })\n" +
+            "          .then(function(t2){\n" +
+            "            if (sendPayload(vid, t2, best.label)) return true;\n" +
+            "            var u3 = buildSubUrl(best.url, '');\n" +
+            "            return origFetch.call(window, u3, { credentials: 'include' })\n" +
+            "              .then(function(r3){ return r3.text(); })\n" +
+            "              .then(function(t3){ return sendPayload(vid, t3, best.label); });\n" +
+            "          });\n" +
+            "      }).catch(function(){ return false; });\n" +
+            "  }\n" +
+            "  window.fetch = function(input, init){\n" +
+            "    var urlStr = (typeof input === 'string') ? input : (input && input.url ? input.url : '');\n" +
+            "    var resPromise = origFetch.apply(this, arguments);\n" +
+            "    try {\n" +
+            "      if (urlStr && urlStr.indexOf('/youtubei/v1/player') !== -1) {\n" +
+            "        resPromise.then(function(resp){\n" +
+            "          try {\n" +
+            "            resp.clone().json().then(function(data){\n" +
+            "              var pVid = data && data.videoDetails && data.videoDetails.videoId;\n" +
+            "              var tr = extractTracksFromObj(data);\n" +
+            "              if (pVid && tr && tr.length) {\n" +
+            "                window.__btvTracksByVid[pVid] = tr;\n" +
+            "                if (getVid() === pVid && window.__btvLoadedVid !== pVid) {\n" +
+            "                  fetchFromTracks(pVid, tr);\n" +
+            "                }\n" +
+            "              }\n" +
+            "            }).catch(function(){});\n" +
+            "          } catch(e){}\n" +
+            "        }).catch(function(){});\n" +
+            "      } else if (urlStr && urlStr.indexOf('/api/timedtext') !== -1 && urlStr.indexOf('__btv=1') === -1) {\n" +
+            "        var vidNow = getVid();\n" +
+            "        if (vidNow && window.__btvLoadedVid !== vidNow) {\n" +
+            "          var bnUrl = buildSubUrl(urlStr, 'json3');\n" +
+            "          origFetch.call(window, bnUrl, { credentials: 'include' }).then(function(r){ return r.text(); }).then(function(txt){\n" +
+            "            if (!sendPayload(vidNow, txt, 'লাইভ-ট্র্যাক')) {\n" +
+            "              var xmlUrl = buildSubUrl(urlStr, 'srv3');\n" +
+            "              origFetch.call(window, xmlUrl, { credentials: 'include' }).then(function(r2){ return r2.text(); }).then(function(t2){ sendPayload(vidNow, t2, 'লাইভ-XML'); }).catch(function(){});\n" +
+            "            }\n" +
+            "          }).catch(function(){});\n" +
+            "        }\n" +
+            "      }\n" +
+            "    } catch(e){}\n" +
+            "    return resPromise;\n" +
             "  };\n" +
             "  var origOpen = XMLHttpRequest.prototype.open;\n" +
             "  XMLHttpRequest.prototype.open = function(method, url){\n" +
-            "    if (typeof url === 'string' && url.indexOf('/api/timedtext') !== -1 && url.indexOf('__btv=1') === -1) {\n" +
+            "    this.__btvUrl = (typeof url === 'string') ? url : '';\n" +
+            "    if (this.__btvUrl.indexOf('/api/timedtext') !== -1 && this.__btvUrl.indexOf('__btv=1') === -1) {\n" +
             "      var vidNow = getVid();\n" +
             "      if (vidNow && window.__btvLoadedVid !== vidNow) {\n" +
-            "        var bnUrl = ensureBanglaUrl(url) + '&__btv=1';\n" +
+            "        var bnUrl = buildSubUrl(this.__btvUrl, 'json3');\n" +
             "        origFetch.call(window, bnUrl, { credentials: 'include' }).then(function(r){ return r.text(); }).then(function(txt){ sendPayload(vidNow, txt, 'লাইভ-XHR'); }).catch(function(){});\n" +
             "      }\n" +
             "    }\n" +
             "    return origOpen.apply(this, arguments);\n" +
             "  };\n" +
-            "  function fetchFromTracks(vid, tracks){\n" +
-            "    var best = pickBestTrack(tracks);\n" +
-            "    if (!best || !best.url) return Promise.resolve(false);\n" +
-            "    var target = ensureBanglaUrl(best.url) + '&__btv=1';\n" +
-            "    return origFetch.call(window, target, { credentials: 'include' })\n" +
-            "      .then(function(r){ return r.text(); })\n" +
-            "      .then(function(txt){\n" +
-            "        if (sendPayload(vid, txt, best.label)) return true;\n" +
-            "        var xmlUrl = target.replace('fmt=json3', 'fmt=srv3');\n" +
-            "        return origFetch.call(window, xmlUrl, { credentials: 'include' })\n" +
-            "          .then(function(r2){ return r2.text(); })\n" +
-            "          .then(function(t2){ return sendPayload(vid, t2, best.label); });\n" +
-            "      }).catch(function(){ return false; });\n" +
-            "  }\n" +
-            "  function extractTracksFromObj(pr){\n" +
-            "    try { return pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer && pr.captions.playerCaptionsTracklistRenderer.captionTracks || null; } catch(e){ return null; }\n" +
-            "  }\n" +
-            "  window.__btvReloadSubs = function(forceVid){\n" +
+            "  var origSend = XMLHttpRequest.prototype.send;\n" +
+            "  XMLHttpRequest.prototype.send = function(){\n" +
+            "    var xhr = this;\n" +
+            "    if (xhr.__btvUrl && xhr.__btvUrl.indexOf('/youtubei/v1/player') !== -1) {\n" +
+            "      xhr.addEventListener('load', function(){\n" +
+            "        try {\n" +
+            "          var data = JSON.parse(xhr.responseText);\n" +
+            "          var pVid = data && data.videoDetails && data.videoDetails.videoId;\n" +
+            "          var tr = extractTracksFromObj(data);\n" +
+            "          if (pVid && tr && tr.length) {\n" +
+            "            window.__btvTracksByVid[pVid] = tr;\n" +
+            "            if (getVid() === pVid && window.__btvLoadedVid !== pVid) {\n" +
+            "              fetchFromTracks(pVid, tr);\n" +
+            "            }\n" +
+            "          }\n" +
+            "        } catch(e){}\n" +
+            "      });\n" +
+            "    }\n" +
+            "    return origSend.apply(this, arguments);\n" +
+            "  };\n" +
+            "  window.__btvReloadSubs = function(forceVid, allowClickCc){\n" +
             "    var vid = forceVid || getVid();\n" +
-            "    if (!vid || window.__btvFetching) return;\n" +
+            "    if (!vid || window.__btvFetching || window.__btvLoadedVid === vid) return;\n" +
             "    window.__btvFetching = true;\n" +
-            "    window.__btvLoadedVid = '';\n" +
             "    var p = Promise.resolve(false);\n" +
             "    try {\n" +
-            "      var mp = document.getElementById('movie_player');\n" +
-            "      if (mp && typeof mp.getPlayerResponse === 'function') {\n" +
-            "        var mpr = mp.getPlayerResponse();\n" +
-            "        if (mpr && mpr.videoDetails && mpr.videoDetails.videoId === vid) {\n" +
-            "          var mtr = extractTracksFromObj(mpr);\n" +
-            "          if (mtr) p = fetchFromTracks(vid, mtr);\n" +
-            "        }\n" +
-            "      }\n" +
+            "      var cachedTr = window.__btvTracksByVid[vid];\n" +
+            "      if (cachedTr && cachedTr.length) p = fetchFromTracks(vid, cachedTr);\n" +
             "    } catch(e){}\n" +
             "    p = p.then(function(ok){\n" +
-            "      if (ok) return true;\n" +
+            "      if (ok || window.__btvLoadedVid === vid) return true;\n" +
+            "      try {\n" +
+            "        var mp = document.getElementById('movie_player');\n" +
+            "        if (mp && typeof mp.getPlayerResponse === 'function') {\n" +
+            "          var mpr = mp.getPlayerResponse();\n" +
+            "          if (mpr && mpr.videoDetails && mpr.videoDetails.videoId === vid) {\n" +
+            "            var mtr = extractTracksFromObj(mpr);\n" +
+            "            if (mtr) return fetchFromTracks(vid, mtr);\n" +
+            "          }\n" +
+            "        }\n" +
+            "      } catch(e){}\n" +
+            "      return false;\n" +
+            "    });\n" +
+            "    p = p.then(function(ok){\n" +
+            "      if (ok || window.__btvLoadedVid === vid) return true;\n" +
             "      try {\n" +
             "        var pr = window.ytInitialPlayerResponse;\n" +
             "        if (pr && pr.videoDetails && pr.videoDetails.videoId === vid) {\n" +
@@ -407,42 +496,60 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "      return false;\n" +
             "    });\n" +
             "    p.then(function(ok){\n" +
-            "      if (ok) return true;\n" +
+            "      if (ok || window.__btvLoadedVid === vid) return true;\n" +
             "      return origFetch.call(window, 'https://m.youtube.com/watch?v=' + encodeURIComponent(vid), { credentials: 'include' })\n" +
             "        .then(function(r){ return r.text(); })\n" +
             "        .then(function(html){\n" +
-            "          var marker = '\"captionTracks\":[';\n" +
-            "          if (html.indexOf(marker) === -1 && html.indexOf('captionTracks') !== -1) {\n" +
-            "            html = html.replace(/\\\\x([0-9a-fA-F]{2})/g, function(_, h){ return String.fromCharCode(parseInt(h, 16)); });\n" +
-            "          }\n" +
-            "          var pos = html.indexOf(marker);\n" +
-            "          if (pos === -1) return false;\n" +
-            "          var start = pos + marker.length - 1;\n" +
-            "          var depth = 0, end = -1;\n" +
-            "          for (var i = start; i < html.length && i < start + 60000; i++) {\n" +
-            "            var ch = html.charAt(i);\n" +
-            "            if (ch === '[') depth++;\n" +
-            "            else if (ch === ']') { depth--; if (depth === 0) { end = i + 1; break; } }\n" +
-            "          }\n" +
-            "          if (end === -1) return false;\n" +
-            "          var tracks = JSON.parse(html.substring(start, end));\n" +
+            "          var tracks = extractTracksFromHtml(html);\n" +
+            "          if (!tracks) return false;\n" +
+            "          window.__btvTracksByVid[vid] = tracks;\n" +
             "          return fetchFromTracks(vid, tracks);\n" +
             "        });\n" +
             "    }).then(function(ok){\n" +
             "      window.__btvFetching = false;\n" +
             "      if (!ok && window.__btvLoadedVid !== vid) {\n" +
-            "        var ccBtn = document.querySelector('.ytp-subtitles-button, button[aria-label*=\"Caption\"], button[aria-label*=\"Subtitle\"]');\n" +
-            "        if (ccBtn && ccBtn.getAttribute('aria-pressed') === 'false') { try { ccBtn.click(); } catch(e){} }\n" +
-            "        AndroidBridge.onSubtitleError(vid, 'সাবটাইটেল খোঁজা হচ্ছে...');\n" +
+            "        if (allowClickCc) {\n" +
+            "          var ccBtn = document.querySelector('button.ytm-closed-captioning-button, .ytp-subtitles-button, button[aria-label*=\"Caption\"], button[aria-label*=\"Subtitle\"], button[aria-label*=\"সাবটাইটেল\"]');\n" +
+            "          if (ccBtn && ccBtn.getAttribute('aria-pressed') !== 'true') { try { ccBtn.click(); } catch(e){} }\n" +
+            "        }\n" +
+            "        AndroidBridge.onSubtitleError(vid, 'সাবটাইটেল পাওয়া যায়নি');\n" +
             "      }\n" +
             "    }).catch(function(){\n" +
             "      window.__btvFetching = false;\n" +
             "    });\n" +
             "  };\n" +
-            "  window.__btvSetVolume = function(v){\n" +
-            "    window.__btvDesiredVol = v;\n" +
+            "  function applyVolNow(v){\n" +
             "    var vidEl = document.querySelector('video');\n" +
-            "    if (vidEl) { try { vidEl.volume = Math.max(0, Math.min(1, v)); vidEl.muted = (v <= 0.001); } catch(e){} }\n" +
+            "    if (vidEl) { try { var cv = Math.max(0, Math.min(1, v)); vidEl.volume = cv; vidEl.muted = (cv <= 0.001); } catch(e){} }\n" +
+            "  }\n" +
+            "  window.__btvSetVolume = function(target){\n" +
+            "    target = Math.max(0, Math.min(1, target));\n" +
+            "    if (window.__btvVolAnim) { clearInterval(window.__btvVolAnim); window.__btvVolAnim = null; }\n" +
+            "    var vidEl = document.querySelector('video');\n" +
+            "    var cur = vidEl ? (vidEl.muted ? 0.0 : vidEl.volume) : window.__btvDesiredVol;\n" +
+            "    if (target <= cur + 0.02) {\n" +
+            "      window.__btvDesiredVol = target;\n" +
+            "      applyVolNow(target);\n" +
+            "      return;\n" +
+            "    }\n" +
+            "    var startVol = cur;\n" +
+            "    var durationMs = 1000;\n" +
+            "    var startTime = Date.now();\n" +
+            "    window.__btvDesiredVol = startVol;\n" +
+            "    applyVolNow(startVol);\n" +
+            "    window.__btvVolAnim = setInterval(function(){\n" +
+            "      var frac = Math.min(1, (Date.now() - startTime) / durationMs);\n" +
+            "      var eased = frac * frac * (3 - 2 * frac);\n" +
+            "      var vNow = startVol + (target - startVol) * eased;\n" +
+            "      window.__btvDesiredVol = vNow;\n" +
+            "      applyVolNow(vNow);\n" +
+            "      if (frac >= 1) {\n" +
+            "        clearInterval(window.__btvVolAnim);\n" +
+            "        window.__btvVolAnim = null;\n" +
+            "        window.__btvDesiredVol = target;\n" +
+            "        applyVolNow(target);\n" +
+            "      }\n" +
+            "    }, 40);\n" +
             "  };\n" +
             "  window.__btvSetRate = function(r){\n" +
             "    window.__btvDesiredRate = r;\n" +
@@ -451,20 +558,26 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "  };\n" +
             "  setInterval(function(){\n" +
             "    var vid = getVid();\n" +
-            "    if (vid && vid !== window.__btvLastVid) {\n" +
+            "    if (vid !== window.__btvLastVid) {\n" +
             "      window.__btvLastVid = vid;\n" +
             "      window.__btvLoadedVid = '';\n" +
+            "      if (window.__btvVolAnim) { clearInterval(window.__btvVolAnim); window.__btvVolAnim = null; }\n" +
             "      window.__btvDesiredVol = 1.0;\n" +
             "      window.__btvDesiredRate = 1.0;\n" +
+            "      applyVolNow(1.0);\n" +
             "      AndroidBridge.onVideoChanged(vid, document.title || 'YouTube', location.href);\n" +
-            "      setTimeout(function(){ window.__btvReloadSubs(vid); }, 700);\n" +
+            "      if (vid) {\n" +
+            "        setTimeout(function(){ window.__btvReloadSubs(vid, false); }, 600);\n" +
+            "        setTimeout(function(){ window.__btvReloadSubs(vid, true); }, 2200);\n" +
+            "        setTimeout(function(){ window.__btvReloadSubs(vid, false); }, 4500);\n" +
+            "      }\n" +
             "    }\n" +
             "    var vidEl = document.querySelector('video');\n" +
             "    if (vidEl && vid) {\n" +
             "      var isAd = !!document.querySelector('.ad-showing, .ad-interrupting, .ytp-ad-player-overlay, .ytp-ad-text, ytm-promoted-sparkles-web-renderer');\n" +
             "      if (!isAd) {\n" +
-            "        if (Math.abs(vidEl.volume - window.__btvDesiredVol) > 0.03) {\n" +
-            "          try { vidEl.volume = window.__btvDesiredVol; vidEl.muted = (window.__btvDesiredVol <= 0.001); } catch(e){}\n" +
+            "        if (!window.__btvVolAnim && Math.abs(vidEl.volume - window.__btvDesiredVol) > 0.03) {\n" +
+            "          applyVolNow(window.__btvDesiredVol);\n" +
             "        }\n" +
             "        if (Math.abs(vidEl.playbackRate - window.__btvDesiredRate) > 0.02) {\n" +
             "          try { vidEl.playbackRate = window.__btvDesiredRate; } catch(e){}\n" +
@@ -512,7 +625,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         fun onSubtitleError(videoId: String, reason: String) {
             if (manualSrtLoadedForVideo == videoId) return
             runOnUiThread {
-                setStatusDotColor(Color.parseColor("#9E9E9E"))
+                if (coordinator.isTtsReady()) {
+                    setStatusDotColor(Color.parseColor("#9E9E9E"))
+                }
             }
         }
 
@@ -525,12 +640,20 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     override fun onEngineState(state: String) {
         runOnUiThread {
             val col = when (state) {
-                "edge" -> Color.parseColor("#4CAF50")
-                "google" -> Color.parseColor("#FFC107")
+                "ready" -> Color.parseColor("#4CAF50")
                 "ad", "slow" -> Color.parseColor("#FF7043")
+                "error" -> Color.parseColor("#E53935")
                 else -> Color.parseColor("#9E9E9E")
             }
             setStatusDotColor(col)
+        }
+    }
+
+    override fun onTtsStatus(ready: Boolean, message: String) {
+        runOnUiThread {
+            if (!ready) {
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -547,16 +670,63 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     override fun onVideoVolume(volume: Float) {
         runOnUiThread {
-            val v = String.format(Locale.US, "%.2f", volume)
-            webView.evaluateJavascript("window.__btvSetVolume && window.__btvSetVolume($v);", null)
+            if (!isExiting) {
+                val v = String.format(Locale.US, "%.2f", volume)
+                webView.evaluateJavascript("window.__btvSetVolume && window.__btvSetVolume($v);", null)
+            }
         }
     }
 
     override fun onVideoRate(rate: Float) {
         runOnUiThread {
-            val r = String.format(Locale.US, "%.2f", rate)
-            webView.evaluateJavascript("window.__btvSetRate && window.__btvSetRate($r);", null)
+            if (!isExiting) {
+                val r = String.format(Locale.US, "%.2f", rate)
+                webView.evaluateJavascript("window.__btvSetRate && window.__btvSetRate($r);", null)
+            }
         }
+    }
+
+    private fun openSystemTtsSettings() {
+        try {
+            val intent = Intent("com.android.settings.TTS_SETTINGS")
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+            } catch (_: Exception) {
+                Toast.makeText(this, "ফোনের Settings > System > Text-to-speech খুলুন", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun exitAppCompletely() {
+        if (isExiting) return
+        isExiting = true
+        PlaybackKeepAliveService.onExitRequested = null
+        PlaybackKeepAliveService.stop(this)
+        coordinator.release()
+        try {
+            webView.allowBackgroundPlayback = false
+            webView.evaluateJavascript("var v=document.querySelector('video');if(v){v.pause();v.muted=true;}", null)
+            webView.stopLoading()
+            webView.onPause()
+            webView.loadUrl("about:blank")
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+        finishAndRemoveTask()
+        Handler(Looper.getMainLooper()).postDelayed({
+            Process.killProcess(Process.myPid())
+        }, 150)
+    }
+
+    private fun showExitConfirmDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("BanglaTube Voice বন্ধ করুন")
+            .setMessage("অ্যাপ ও ব্যাকগ্রাউন্ড ভয়েস সম্পূর্ণ বন্ধ করতে চান?")
+            .setPositiveButton("সম্পূর্ণ বন্ধ করুন (Exit)") { _, _ -> exitAppCompletely() }
+            .setNegativeButton("থাক", null)
+            .show()
     }
 
     private fun showControlDialog() {
@@ -578,31 +748,24 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             return tv
         }
 
-        addLabel("ভয়েস ইঞ্জিন (ব্লক হলে অটো ব্যাকআপ):")
-        val engineModes = listOf(
-            PrefsStore.ENGINE_AUTO to "অটো (Edge-TTS + Google ব্যাকআপ)",
-            PrefsStore.ENGINE_EDGE to "শুধু Edge-TTS (স্বাভাবিক কণ্ঠ)",
-            PrefsStore.ENGINE_GOOGLE to "শুধু Google TTS (অফলাইন)"
-        )
-        val engineSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                engineModes.map { it.second }
-            )
-            val idx = engineModes.indexOfFirst { it.first == prefs.engineMode }.coerceAtLeast(0)
-            setSelection(idx)
+        val statusTv = TextView(this).apply {
+            val prefix = if (coordinator.isTtsReady()) "✅ " else "⚠ "
+            text = prefix + coordinator.getTtsStatusSummary()
+            textSize = 13f
+            setTextColor(if (coordinator.isTtsReady()) Color.parseColor("#81C784") else Color.parseColor("#FF8A65"))
+            setPadding(0, 0, 0, 10)
         }
-        box.addView(engineSpinner)
+        box.addView(statusTv)
 
-        addLabel("বাংলা কণ্ঠ (Edge-TTS):")
+        addLabel("বাংলা কণ্ঠ (Google TTS):")
+        val voiceOpts = coordinator.getBanglaVoiceOptions()
         val voiceSpinner = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
-                PrefsStore.VOICE_OPTIONS.map { it.label }
+                voiceOpts.map { it.second }
             )
-            val idx = PrefsStore.VOICE_OPTIONS.indexOfFirst { it.id == prefs.voiceId }.coerceAtLeast(0)
+            val idx = voiceOpts.indexOfFirst { it.first == prefs.voiceName }.coerceAtLeast(0)
             setSelection(idx)
         }
         box.addView(voiceSpinner)
@@ -696,12 +859,10 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             .setTitle("BanglaTube Voice সেটিংস")
             .setView(scroll)
             .setPositiveButton("সেভ করুন") { _, _ ->
-                val newEngine = engineModes[engineSpinner.selectedItemPosition].first
-                val newVoice = PrefsStore.VOICE_OPTIONS[voiceSpinner.selectedItemPosition].id
-                val voiceChanged = (newEngine != prefs.engineMode) || (newVoice != prefs.voiceId)
+                val newVoice = voiceOpts[voiceSpinner.selectedItemPosition].first
+                val voiceChanged = (newVoice != prefs.voiceName)
 
-                prefs.engineMode = newEngine
-                prefs.voiceId = newVoice
+                prefs.voiceName = newVoice
                 prefs.baseSpeed = curBaseSpd
                 prefs.maxSpeed = curMaxSpd
                 prefs.duckVolume = curDuckVol
@@ -714,22 +875,32 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 val bgJs = if (prefs.backgroundPlayEnabled) "true" else "false"
                 webView.evaluateJavascript("window.__btvBgPlay = $bgJs;", null)
                 if (!prefs.subtitleOverlayEnabled) subtitleOverlay.visibility = View.GONE
-                if (voiceChanged) coordinator.invalidateVoiceCache()
+                if (voiceChanged) coordinator.applyVoiceSelection()
                 Toast.makeText(this, "সেটিংস সংরক্ষণ হয়েছে", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("বন্ধ", null)
             .create()
 
-        fun addActionBtn(label: String, onClick: () -> Unit) {
+        fun addActionBtn(label: String, bgColor: Int? = null, onClick: () -> Unit) {
             val b = Button(this).apply {
                 text = label
                 isAllCaps = false
+                if (bgColor != null) {
+                    setBackgroundColor(bgColor)
+                    setTextColor(Color.WHITE)
+                }
                 setOnClickListener {
                     dialog.dismiss()
                     onClick()
                 }
             }
-            box.addView(b)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 10
+            }
+            box.addView(b, lp)
         }
 
         addActionBtn("📂 নিজের .srt / .vtt সাবটাইটেল লোড করুন") { openSrtPicker() }
@@ -737,10 +908,14 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         addActionBtn("🗣 নিজস্ব উচ্চারণ তালিকা (Custom Words)") { showCustomWordsDialog() }
         addActionBtn("🔄 সাবটাইটেল আবার খুঁজুন (Reload)") {
             manualSrtLoadedForVideo = ""
-            webView.evaluateJavascript("window.__btvReloadSubs && window.__btvReloadSubs();", null)
+            webView.evaluateJavascript("window.__btvLoadedVid='';window.__btvReloadSubs && window.__btvReloadSubs(null, true);", null)
             Toast.makeText(this, "সাবটাইটেল রিলোড করা হচ্ছে...", Toast.LENGTH_SHORT).show()
         }
+        addActionBtn("🎙 ফোনের Google TTS ভয়েস সেটিংস") { openSystemTtsSettings() }
         addActionBtn("🏠 ইউটিউব হোম পেজে ফিরুন") { webView.loadUrl(HOME_URL) }
+        addActionBtn("⏻ অ্যাপ সম্পূর্ণ বন্ধ করুন (Exit)", Color.parseColor("#C62828")) {
+            exitAppCompletely()
+        }
 
         dialog.show()
     }
@@ -928,6 +1103,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     override fun onPause() {
         super.onPause()
+        if (isExiting) return
         webView.allowBackgroundPlayback = prefs.backgroundPlayEnabled
         if (prefs.backgroundPlayEnabled) {
             PlaybackKeepAliveService.start(this)
@@ -938,6 +1114,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     override fun onResume() {
         super.onResume()
+        if (isExiting) return
         PlaybackKeepAliveService.stop(this)
         webView.onResume()
     }
@@ -952,13 +1129,16 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             webView.goBack()
             return
         }
-        super.onBackPressed()
+        showExitConfirmDialog()
     }
 
     override fun onDestroy() {
+        PlaybackKeepAliveService.onExitRequested = null
         PlaybackKeepAliveService.stop(this)
-        coordinator.release()
-        webView.destroy()
+        if (!isExiting) {
+            coordinator.release()
+            try { webView.destroy() } catch (_: Exception) {}
+        }
         super.onDestroy()
     }
 }
