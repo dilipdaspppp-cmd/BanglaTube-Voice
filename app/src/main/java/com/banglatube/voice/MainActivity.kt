@@ -288,8 +288,11 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     private fun injectControllerJs() {
         val bgFlag = if (prefs.backgroundPlayEnabled) "true" else "false"
+        val ccSizePx = prefs.ytCcFontSize
         val js = "(function(){\n" +
             "  window.__btvBgPlay = " + bgFlag + ";\n" +
+            "  window.__btvCcSize = " + ccSizePx + ";\n" +
+            "  if (window.__btvSetCcSize) { window.__btvSetCcSize(" + ccSizePx + "); }\n" +
             "  if (window.__btvInstalled) { return; }\n" +
             "  window.__btvInstalled = true;\n" +
             "  window.__btvLastVid = '';\n" +
@@ -299,6 +302,21 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "  window.__btvVolAnim = null;\n" +
             "  window.__btvFetching = false;\n" +
             "  window.__btvTracksByVid = {};\n" +
+            "  window.__btvSetCcSize = function(px){\n" +
+            "    window.__btvCcSize = px;\n" +
+            "    var css = '.ytp-caption-window-container, .ytp-caption-window-container *, .caption-window, .caption-window *, .ytp-caption-segment, .captions-text, .captions-text *, .caption-visual-line, ytm-caption-window-container, ytm-caption-window-container *, .ytm-caption-window-container, .ytm-caption-window-container * { font-size: ' + px + 'px !important; line-height: 1.12 !important; } ' +\n" +
+            "      '.caption-window, .ytp-caption-window-bottom, .ytp-caption-window-top, ytm-caption-window-container { padding: 1px 4px !important; max-width: 92% !important; } ' +\n" +
+            "      '.ytp-caption-segment { padding: 0px 2px !important; } ' +\n" +
+            "      'video::cue { font-size: ' + px + 'px !important; }';\n" +
+            "    var st = document.getElementById('__btv_cc_style');\n" +
+            "    if (!st) {\n" +
+            "      st = document.createElement('style');\n" +
+            "      st.id = '__btv_cc_style';\n" +
+            "      (document.head || document.documentElement).appendChild(st);\n" +
+            "    }\n" +
+            "    st.textContent = css;\n" +
+            "  };\n" +
+            "  window.__btvSetCcSize(window.__btvCcSize);\n" +
             "  try {\n" +
             "    var hdDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');\n" +
             "    var vsDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');\n" +
@@ -557,6 +575,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "    if (vidEl) { try { vidEl.playbackRate = Math.max(0.5, Math.min(1.5, r)); } catch(e){} }\n" +
             "  };\n" +
             "  setInterval(function(){\n" +
+            "    if (!document.getElementById('__btv_cc_style') && window.__btvSetCcSize) {\n" +
+            "      window.__btvSetCcSize(window.__btvCcSize || 9);\n" +
+            "    }\n" +
             "    var vid = getVid();\n" +
             "    if (vid !== window.__btvLastVid) {\n" +
             "      window.__btvLastVid = vid;\n" +
@@ -834,6 +855,22 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         }
         box.addView(gapBar)
 
+        var curCcSize = prefs.ytCcFontSize
+        val ccSizeLbl = addLabel("ইউটিউব CC লেখার সাইজ: ${curCcSize}px (একদম ছোট = ৭–৯)")
+        val ccSizeBar = SeekBar(this).apply {
+            max = 11
+            progress = (curCcSize - 7).coerceIn(0, 11)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    curCcSize = 7 + p
+                    ccSizeLbl.text = "ইউটিউব CC লেখার সাইজ: ${curCcSize}px (একদম ছোট = ৭–৯)"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        box.addView(ccSizeBar)
+
         val swAutoSlow = Switch(this).apply {
             text = "বড় লাইনে ইউটিউব অটো-স্লো (০.৬৫×–০.৯৪×)"
             isChecked = prefs.autoSlowEnabled
@@ -867,6 +904,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 prefs.maxSpeed = curMaxSpd
                 prefs.duckVolume = curDuckVol
                 prefs.gapRestoreSec = curGap
+                prefs.ytCcFontSize = curCcSize
                 prefs.autoSlowEnabled = swAutoSlow.isChecked
                 prefs.subtitleOverlayEnabled = swOverlay.isChecked
                 prefs.backgroundPlayEnabled = swBgPlay.isChecked
@@ -874,6 +912,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 webView.allowBackgroundPlayback = prefs.backgroundPlayEnabled
                 val bgJs = if (prefs.backgroundPlayEnabled) "true" else "false"
                 webView.evaluateJavascript("window.__btvBgPlay = $bgJs;", null)
+                webView.evaluateJavascript("window.__btvSetCcSize && window.__btvSetCcSize($curCcSize);", null)
                 if (!prefs.subtitleOverlayEnabled) subtitleOverlay.visibility = View.GONE
                 if (voiceChanged) coordinator.applyVoiceSelection()
                 Toast.makeText(this, "সেটিংস সংরক্ষণ হয়েছে", Toast.LENGTH_SHORT).show()
