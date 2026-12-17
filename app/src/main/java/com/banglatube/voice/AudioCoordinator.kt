@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -29,69 +30,234 @@ class AudioCoordinator(
         fun onSubtitleDisplay(text: String)
         fun onVideoVolume(volume: Float)
         fun onVideoRate(rate: Float)
+        fun onTtsStatus(ready: Boolean, message: String)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cacheRoot = File(context.cacheDir, "btv_audio_cache").apply { mkdirs() }
-    private val worker = Executors.newFixedThreadPool(2)
+    private val worker = Executors.newSingleThreadExecutor()
     private val googleLock = Any()
 
+    @Volatile private var released = false
     @Volatile private var cues: List<Cue> = emptyList()
     @Volatile private var currentVideoId: String = ""
     @Volatile private var sessionToken: Int = 0
 
     private val cachedFiles = ConcurrentHashMap<Int, File>()
-    private val cachedEngine = ConcurrentHashMap<Int, String>()
     private val inFlight = mutableSetOf<Int>()
 
     private var mediaPlayer: MediaPlayer? = null
     private var isSpeaking = false
     private var isDucked = false
+    private var currentTargetVolume = 1.0f
     private var currentVideoRate = 1.0f
     private var lastTickTime = -1.0
     private var lastPlayedIndex = -1
     private var speakingIndex = -1
-    private var edgeCooldownUntil = 0L
     private var adPaused = false
 
     private var googleTts: TextToSpeech? = null
     @Volatile private var googleTtsReady = false
+    @Volatile private var ttsStatusMessage = "Google TTS চালু হচ্ছে..."
+    @Volatile private var directSpeakMode = false
+    private var synthFailCount = 0
+    private var activeDirectUtteranceId: String = ""
+    private var availableBanglaVoices: List<Voice> = emptyList()
     private val googleWaiters = ConcurrentHashMap<String, Pair<CountDownLatch, AtomicBoolean>>()
 
     init {
-        initGoogleTts()
+        initGoogleTts(preferGoogleEngine = true)
     }
 
-    private fun initGoogleTts() {
-        googleTts = TextToSpeech(context.applicationContext) { status ->
+    private fun initGoogleTts(preferGoogleEngine: Boolean) {
+        if (released) return
+        val initListener = TextToSpeech.OnInitListener { status ->
+            if (released) return@OnInitListener
             if (status == TextToSpeech.SUCCESS) {
-                val tts = googleTts ?: return@TextToSpeech
-                val rIn = tts.setLanguage(Locale("bn", "IN"))
-                if (rIn == TextToSpeech.LANG_MISSING_DATA || rIn == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    tts.setLanguage(Locale("bn", "BD"))
-                }
-                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
-                    override fun onDone(utteranceId: String?) {
-                        val p = googleWaiters.remove(utteranceId ?: return) ?: return
-                        p.second.set(true)
-                        p.first.countDown()
-                    }
-                    @Suppress("DEPRECATION")
-                    override fun onError(utteranceId: String?) {
-                        val p = googleWaiters.remove(utteranceId ?: return) ?: return
-                        p.second.set(false)
-                        p.first.countDown()
-                    }
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                        val p = googleWaiters.remove(utteranceId ?: return) ?: return
-                        p.second.set(false)
-                        p.first.countDown()
-                    }
-                })
-                googleTtsReady = true
+                setupGoogleTtsEngine()
+            } else if (preferGoogleEngine) {
+                try { googleTts?.shutdown() } catch (_: Exception) {}
+                googleTts = null
+                initGoogleTts(preferGoogleEngine = false)
+            } else {
+                googleTtsReady = false
+                ttsStatusMessage = "ফোনের Google TTS চালু করা যায়নি। সেটিংস থেকে Google TTS চেক করুন।"
+                listener.onEngineState("error")
+                listener.onTtsStatus(false, ttsStatusMessage)
             }
         }
+        googleTts = if (preferGoogleEngine) {
+            TextToSpeech(context.applicationContext, initListener, "com.google.android.tts")
+        } else {
+            TextToSpeech(context.applicationContext, initListener)
+        }
+    }
+
+    private fun setupGoogleTtsEngine() {
+        val tts = googleTts ?: return
+        try {
+            tts.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+        } catch (_: Exception) {
+        }
+
+        val bnIn = Locale.Builder().setLanguage("bn").setRegion("IN").build()
+        val bnBd = Locale.Builder().setLanguage("bn").setRegion("BD").build()
+        val bnAny = Locale.Builder().setLanguage("bn").build()
+
+        val found = mutableListOf<Voice>()
+        try {
+            val all = tts.voices
+            if (all != null) {
+                for (v in all) {
+                    val lang = v.locale?.language?.lowercase(Locale.ROOT) ?: ""
+                    val nm = v.name?.lowercase(Locale.ROOT) ?: ""
+                    if (lang == "bn" || nm.startsWith("bn-") || nm.startsWith("bn_")) {
+                        found.add(v)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        found.sortWith(compareBy<Voice>(
+            { if (it.locale?.country.equals("IN", ignoreCase = true)) 0 else 1 },
+            { if (it.isNetworkConnectionRequired) 1 else 0 },
+            { it.name }
+        ))
+        availableBanglaVoices = found
+
+        var langOk = false
+        val savedName = prefs.voiceName
+        if (savedName.isNotBlank()) {
+            val match = found.firstOrNull { it.name == savedName }
+            if (match != null) {
+                if (tts.setVoice(match) == TextToSpeech.SUCCESS) {
+                    langOk = true
+                }
+            }
+        }
+
+        if (!langOk) {
+            val rIn = tts.setLanguage(bnIn)
+            if (rIn >= TextToSpeech.LANG_AVAILABLE) {
+                langOk = true
+            } else {
+                val rBd = tts.setLanguage(bnBd)
+                if (rBd >= TextToSpeech.LANG_AVAILABLE) {
+                    langOk = true
+                } else {
+                    val rAny = tts.setLanguage(bnAny)
+                    if (rAny >= TextToSpeech.LANG_AVAILABLE) {
+                        langOk = true
+                    } else if (found.isNotEmpty()) {
+                        langOk = (tts.setVoice(found[0]) == TextToSpeech.SUCCESS)
+                    }
+                }
+            }
+        }
+
+        tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                val id = utteranceId ?: return
+                val waiter = googleWaiters.remove(id)
+                if (waiter != null) {
+                    waiter.second.set(true)
+                    waiter.first.countDown()
+                    return
+                }
+                if (id == activeDirectUtteranceId) {
+                    val idx = speakingIndex
+                    mainHandler.post { onCueFinished(idx) }
+                }
+            }
+            @Suppress("DEPRECATION")
+            override fun onError(utteranceId: String?) {
+                handleUtteranceError(utteranceId)
+            }
+            override fun onError(utteranceId: String?, errorCode: Int) {
+                handleUtteranceError(utteranceId)
+            }
+        })
+
+        googleTtsReady = langOk
+        if (langOk) {
+            val countInfo = if (found.isNotEmpty()) " (${found.size}টি বাংলা কণ্ঠ)" else ""
+            ttsStatusMessage = "Google TTS প্রস্তুত$countInfo"
+            listener.onTtsStatus(true, ttsStatusMessage)
+            mainHandler.post {
+                if (cues.isNotEmpty() && prefs.readerEnabled) {
+                    listener.onEngineState("ready")
+                    val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
+                    prefetchAround(idx)
+                } else {
+                    listener.onEngineState("idle")
+                }
+            }
+        } else {
+            ttsStatusMessage = "ফোনে বাংলা Google TTS ডেটা ডাউনলোড নেই। সেটিংস থেকে Google TTS খুলে বাংলা ডাউনলোড করুন।"
+            listener.onEngineState("error")
+            listener.onTtsStatus(false, ttsStatusMessage)
+        }
+    }
+
+    private fun handleUtteranceError(utteranceId: String?) {
+        val id = utteranceId ?: return
+        val waiter = googleWaiters.remove(id)
+        if (waiter != null) {
+            waiter.second.set(false)
+            waiter.first.countDown()
+            return
+        }
+        if (id == activeDirectUtteranceId) {
+            val idx = speakingIndex
+            mainHandler.post { onCueFinished(idx) }
+        }
+    }
+
+    fun getTtsStatusSummary(): String = ttsStatusMessage
+    fun isTtsReady(): Boolean = googleTtsReady
+
+    fun getBanglaVoiceOptions(): List<Pair<String, String>> {
+        val out = mutableListOf("" to "অটো (সেরা বাংলা কণ্ঠ)")
+        for ((idx, v) in availableBanglaVoices.withIndex()) {
+            val region = when {
+                v.locale?.country.equals("IN", ignoreCase = true) -> "পশ্চিমবঙ্গ"
+                v.locale?.country.equals("BD", ignoreCase = true) -> "বাংলাদেশ"
+                else -> "বাংলা"
+            }
+            val mode = if (v.isNetworkConnectionRequired) "অনলাইন" else "অফলাইন"
+            val shortCode = v.name.substringAfterLast("-").take(10)
+            out.add(v.name to "$region কণ্ঠ ${idx + 1} ($mode · $shortCode)")
+        }
+        return out
+    }
+
+    fun applyVoiceSelection() {
+        val tts = googleTts ?: return
+        synchronized(googleLock) {
+            val wanted = prefs.voiceName
+            if (wanted.isNotBlank()) {
+                val match = availableBanglaVoices.firstOrNull { it.name == wanted }
+                if (match != null) {
+                    try { tts.setVoice(match) } catch (_: Exception) {}
+                }
+            } else {
+                val bnIn = Locale.Builder().setLanguage("bn").setRegion("IN").build()
+                val r = tts.setLanguage(bnIn)
+                if (r < TextToSpeech.LANG_AVAILABLE) {
+                    tts.setLanguage(Locale.Builder().setLanguage("bn").setRegion("BD").build())
+                }
+            }
+        }
+        directSpeakMode = false
+        synthFailCount = 0
+        invalidateVoiceCache()
     }
 
     fun clearForNewVideo(videoId: String) {
@@ -101,10 +267,12 @@ class AudioCoordinator(
             cues = emptyList()
             stopPlaybackInternal(restoreAll = true)
             clearCacheFiles()
+            currentTargetVolume = 1.0f
+            isDucked = false
             lastPlayedIndex = -1
             lastTickTime = -1.0
             listener.onSubtitleDisplay("")
-            listener.onEngineState("idle")
+            listener.onEngineState(if (googleTtsReady) "idle" else "error")
         }
     }
 
@@ -117,12 +285,15 @@ class AudioCoordinator(
             clearCacheFiles()
             lastPlayedIndex = -1
             if (newCues.isNotEmpty() && prefs.readerEnabled) {
-                val initEngine = if (prefs.engineMode == PrefsStore.ENGINE_GOOGLE) "google" else "edge"
-                listener.onEngineState(initEngine)
-                val startIdx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                prefetchAround(startIdx)
+                if (googleTtsReady) {
+                    listener.onEngineState("ready")
+                    val startIdx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
+                    prefetchAround(startIdx)
+                } else {
+                    listener.onEngineState("error")
+                }
             } else {
-                listener.onEngineState("idle")
+                listener.onEngineState(if (googleTtsReady) "idle" else "error")
             }
         }
     }
@@ -141,11 +312,10 @@ class AudioCoordinator(
     fun invalidateVoiceCache() {
         mainHandler.post {
             sessionToken++
-            edgeCooldownUntil = 0L
             stopPlaybackInternal(restoreAll = true)
             clearCacheFiles()
             lastPlayedIndex = -1
-            if (cues.isNotEmpty() && prefs.readerEnabled) {
+            if (cues.isNotEmpty() && prefs.readerEnabled && googleTtsReady) {
                 val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
                 prefetchAround(idx)
             }
@@ -160,15 +330,20 @@ class AudioCoordinator(
                 listener.onEngineState("idle")
             } else if (cues.isNotEmpty()) {
                 lastPlayedIndex = -1
-                val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                prefetchAround(idx)
-                listener.onEngineState(if (prefs.engineMode == PrefsStore.ENGINE_GOOGLE) "google" else "edge")
+                if (googleTtsReady) {
+                    val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
+                    prefetchAround(idx)
+                    listener.onEngineState("ready")
+                } else {
+                    listener.onEngineState("error")
+                }
             }
         }
     }
 
     fun onVideoTick(videoId: String, currentTime: Double, isPaused: Boolean, isAd: Boolean) {
         mainHandler.post {
+            if (released) return@post
             if (videoId.isNotEmpty() && currentVideoId.isNotEmpty() && videoId != currentVideoId) {
                 return@post
             }
@@ -191,27 +366,26 @@ class AudioCoordinator(
             } else if (adPaused) {
                 adPaused = false
                 lastPlayedIndex = -1
-                listener.onEngineState(if (prefs.engineMode == PrefsStore.ENGINE_GOOGLE) "google" else "edge")
+                listener.onEngineState(if (googleTtsReady) "ready" else "error")
             }
 
             if (isPaused) {
                 if (isSpeaking) {
-                    try {
-                        mediaPlayer?.let { if (it.isPlaying) it.pause() }
-                    } catch (_: Exception) {
+                    if (directSpeakMode) {
+                        stopPlaybackInternal(restoreAll = false)
+                        lastPlayedIndex = -1
+                    } else {
+                        try { mediaPlayer?.let { if (it.isPlaying) it.pause() } } catch (_: Exception) {}
                     }
                     setVideoRate(1.0f)
                 }
                 return@post
-            } else if (isSpeaking) {
-                try {
-                    mediaPlayer?.let { if (!it.isPlaying) it.start() }
-                } catch (_: Exception) {
-                }
+            } else if (isSpeaking && !directSpeakMode) {
+                try { mediaPlayer?.let { if (!it.isPlaying) it.start() } } catch (_: Exception) {}
             }
 
             val list = cues
-            if (list.isEmpty()) return@post
+            if (list.isEmpty() || !googleTtsReady) return@post
 
             if (lastTickTime >= 0.0 && abs(currentTime - lastTickTime) > 1.8) {
                 stopPlaybackInternal(restoreAll = true)
@@ -221,22 +395,28 @@ class AudioCoordinator(
 
             val idx = findCueIndexForTime(currentTime)
             if (idx >= 0) {
-                prefetchAround(idx)
-                pruneOldCache(idx)
+                if (!directSpeakMode) {
+                    prefetchAround(idx)
+                    pruneOldCache(idx)
+                }
 
                 if (!isSpeaking && idx != lastPlayedIndex) {
                     val cue = list[idx]
-                    val file = cachedFiles[idx]
-                    if (file != null && file.exists() && file.length() > 200) {
-                        playCue(idx, cue, file, currentTime)
+                    if (directSpeakMode) {
+                        playCueDirect(idx, cue, currentTime)
                     } else {
-                        ensureSynthesized(idx, cue, sessionToken)
+                        val file = cachedFiles[idx]
+                        if (file != null && file.exists() && file.length() > 100) {
+                            playCueFromFile(idx, cue, file, currentTime)
+                        } else {
+                            ensureSynthesized(idx, cue, sessionToken)
+                        }
                     }
                 }
             } else if (!isSpeaking) {
                 val nextIdx = findNextCueIndex(currentTime)
                 if (nextIdx >= 0) {
-                    prefetchAround(nextIdx)
+                    if (!directSpeakMode) prefetchAround(nextIdx)
                     val gapToNext = list[nextIdx].start - currentTime
                     if (isDucked && gapToNext >= prefs.gapRestoreSec) {
                         setVideoVolume(1.0f)
@@ -254,10 +434,10 @@ class AudioCoordinator(
         val list = cues
         for (i in list.indices) {
             val c = list[i]
-            if (t >= c.start - 0.15 && t < c.slotEnd - 0.05) {
+            if (t >= c.start - 0.18 && t < c.slotEnd - 0.04) {
                 return i
             }
-            if (c.start > t + 0.2) break
+            if (c.start > t + 0.25) break
         }
         return -1
     }
@@ -271,6 +451,7 @@ class AudioCoordinator(
     }
 
     private fun prefetchAround(centerIdx: Int) {
+        if (directSpeakMode || !googleTtsReady) return
         val list = cues
         val token = sessionToken
         val end = minOf(list.size - 1, centerIdx + 4)
@@ -286,52 +467,31 @@ class AudioCoordinator(
         for (k in keys) {
             if (k < keepFrom) {
                 cachedFiles.remove(k)?.delete()
-                cachedEngine.remove(k)
             }
         }
     }
 
     private fun ensureSynthesized(idx: Int, cue: Cue, token: Int) {
-        if (cachedFiles.containsKey(idx)) return
+        if (directSpeakMode || !googleTtsReady || cachedFiles.containsKey(idx)) return
         synchronized(inFlight) {
             if (inFlight.contains(idx)) return
             inFlight.add(idx)
         }
-        val mode = prefs.engineMode
-        val voice = prefs.voiceId
 
         worker.execute {
             try {
-                if (token != sessionToken) return@execute
-                var usedEngine = ""
-                var outFile: File? = null
-
-                val tryEdge = (mode == PrefsStore.ENGINE_EDGE) ||
-                    (mode == PrefsStore.ENGINE_AUTO && System.currentTimeMillis() >= edgeCooldownUntil)
-
-                if (tryEdge) {
-                    val mp3 = File(cacheRoot, "cue_${token}_$idx.mp3")
-                    val ok = EdgeTtsClient.synthesizeToFile(cue.spokenText, voice, mp3)
-                    if (ok && token == sessionToken) {
-                        outFile = mp3
-                        usedEngine = "edge"
-                    } else if (mode == PrefsStore.ENGINE_AUTO) {
-                        edgeCooldownUntil = System.currentTimeMillis() + 45_000L
+                if (released || token != sessionToken || directSpeakMode) return@execute
+                val wav = File(cacheRoot, "cue_${token}_$idx.wav")
+                val ok = synthesizeWithGoogleTts(cue.spokenText, wav)
+                if (ok && !released && token == sessionToken) {
+                    synthFailCount = 0
+                    cachedFiles[idx] = wav
+                } else if (!released && token == sessionToken) {
+                    synthFailCount++
+                    if (synthFailCount >= 2) {
+                        directSpeakMode = true
+                        mainHandler.post { lastPlayedIndex = -1 }
                     }
-                }
-
-                if (outFile == null && mode != PrefsStore.ENGINE_EDGE && token == sessionToken) {
-                    val wav = File(cacheRoot, "cue_${token}_$idx.wav")
-                    val ok = synthesizeWithGoogleTts(cue.spokenText, wav)
-                    if (ok && token == sessionToken) {
-                        outFile = wav
-                        usedEngine = "google"
-                    }
-                }
-
-                if (outFile != null && token == sessionToken) {
-                    cachedFiles[idx] = outFile
-                    cachedEngine[idx] = usedEngine
                 }
             } finally {
                 synchronized(inFlight) {
@@ -342,7 +502,7 @@ class AudioCoordinator(
     }
 
     private fun synthesizeWithGoogleTts(text: String, outFile: File): Boolean {
-        if (!googleTtsReady) return false
+        if (!googleTtsReady || released) return false
         val tts = googleTts ?: return false
         synchronized(googleLock) {
             val uid = "g_" + UUID.randomUUID().toString()
@@ -351,13 +511,18 @@ class AudioCoordinator(
             googleWaiters[uid] = Pair(latch, okFlag)
             return try {
                 outFile.parentFile?.mkdirs()
-                val res = tts.synthesizeToFile(text, Bundle(), outFile, uid)
+                tts.setSpeechRate(1.0f)
+                tts.setPitch(1.0f)
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uid)
+                }
+                val res = tts.synthesizeToFile(text, params, outFile, uid)
                 if (res != TextToSpeech.SUCCESS) {
                     googleWaiters.remove(uid)
                     false
                 } else {
-                    latch.await(10, TimeUnit.SECONDS)
-                    okFlag.get() && outFile.exists() && outFile.length() > 400
+                    latch.await(12, TimeUnit.SECONDS)
+                    okFlag.get() && outFile.exists() && outFile.length() > 100
                 }
             } catch (_: Exception) {
                 googleWaiters.remove(uid)
@@ -366,7 +531,26 @@ class AudioCoordinator(
         }
     }
 
-    private fun playCue(idx: Int, cue: Cue, file: File, currentTime: Double) {
+    private fun computeSpeedAndRate(audioDur: Double, avail: Double): Pair<Float, Float> {
+        val rawRatio = (audioDur / avail.coerceAtLeast(0.45)).toFloat()
+        val baseSpd = prefs.baseSpeed
+        val maxSpd = maxOf(prefs.maxSpeed, baseSpd)
+
+        return if (rawRatio <= baseSpd) {
+            Pair(baseSpd, 1.0f)
+        } else if (rawRatio <= maxSpd) {
+            Pair(rawRatio, 1.0f)
+        } else {
+            val videoRate = if (prefs.autoSlowEnabled) {
+                (maxSpd / rawRatio).coerceIn(0.65f, 0.94f)
+            } else {
+                1.0f
+            }
+            Pair(maxSpd, videoRate)
+        }
+    }
+
+    private fun playCueFromFile(idx: Int, cue: Cue, file: File, currentTime: Double) {
         stopPlaybackInternal(restoreAll = false)
         val mp = MediaPlayer()
         try {
@@ -381,28 +565,7 @@ class AudioCoordinator(
 
             val audioDur = (mp.duration / 1000.0).coerceAtLeast(0.25)
             val avail = (cue.slotEnd - currentTime).coerceAtLeast(0.45)
-            val rawRatio = (audioDur / avail).toFloat()
-
-            val baseSpd = prefs.baseSpeed
-            val maxSpd = maxOf(prefs.maxSpeed, baseSpd)
-
-            val voiceSpeed: Float
-            val videoRate: Float
-
-            if (rawRatio <= baseSpd) {
-                voiceSpeed = baseSpd
-                videoRate = 1.0f
-            } else if (rawRatio <= maxSpd) {
-                voiceSpeed = rawRatio
-                videoRate = 1.0f
-            } else {
-                voiceSpeed = maxSpd
-                videoRate = if (prefs.autoSlowEnabled) {
-                    (maxSpd / rawRatio).coerceIn(0.65f, 0.94f)
-                } else {
-                    1.0f
-                }
-            }
+            val (voiceSpeed, videoRate) = computeSpeedAndRate(audioDur, avail)
 
             mediaPlayer = mp
             isSpeaking = true
@@ -410,27 +573,18 @@ class AudioCoordinator(
             lastPlayedIndex = idx
 
             mp.setOnCompletionListener {
-                mainHandler.post {
-                    onCueFinished(idx)
-                }
+                mainHandler.post { onCueFinished(idx) }
             }
             mp.setOnErrorListener { _, _, _ ->
-                mainHandler.post {
-                    onCueFinished(idx)
-                }
+                mainHandler.post { onCueFinished(idx) }
                 true
             }
 
             setVideoVolume(prefs.duckVolume)
             setVideoRate(videoRate)
 
-            val eng = cachedEngine[idx] ?: "edge"
-            listener.onEngineState(if (videoRate < 0.98f) "slow" else eng)
-            if (prefs.subtitleOverlayEnabled) {
-                listener.onSubtitleDisplay(cue.displayText)
-            } else {
-                listener.onSubtitleDisplay("")
-            }
+            listener.onEngineState(if (videoRate < 0.98f) "slow" else "ready")
+            listener.onSubtitleDisplay(if (prefs.subtitleOverlayEnabled) cue.displayText else "")
 
             try {
                 mp.playbackParams = mp.playbackParams.setSpeed(voiceSpeed).setPitch(1.0f)
@@ -445,6 +599,40 @@ class AudioCoordinator(
             isSpeaking = false
             speakingIndex = -1
             setVideoRate(1.0f)
+            playCueDirect(idx, cue, currentTime)
+        }
+    }
+
+    private fun playCueDirect(idx: Int, cue: Cue, currentTime: Double) {
+        val tts = googleTts ?: return
+        stopPlaybackInternal(restoreAll = false)
+        val estDur = maxOf(0.8, cue.spokenText.length * 0.085)
+        val avail = (cue.slotEnd - currentTime).coerceAtLeast(0.45)
+        val (voiceSpeed, videoRate) = computeSpeedAndRate(estDur, avail)
+
+        val uid = "d_" + UUID.randomUUID().toString()
+        activeDirectUtteranceId = uid
+        isSpeaking = true
+        speakingIndex = idx
+        lastPlayedIndex = idx
+
+        setVideoVolume(prefs.duckVolume)
+        setVideoRate(videoRate)
+        listener.onEngineState(if (videoRate < 0.98f) "slow" else "ready")
+        listener.onSubtitleDisplay(if (prefs.subtitleOverlayEnabled) cue.displayText else "")
+
+        try {
+            tts.setSpeechRate(voiceSpeed)
+            tts.setPitch(1.0f)
+            val params = Bundle().apply {
+                putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uid)
+            }
+            val res = tts.speak(cue.spokenText, TextToSpeech.QUEUE_FLUSH, params, uid)
+            if (res != TextToSpeech.SUCCESS) {
+                onCueFinished(idx)
+            }
+        } catch (_: Exception) {
+            onCueFinished(idx)
         }
     }
 
@@ -452,12 +640,12 @@ class AudioCoordinator(
         if (speakingIndex != finishedIdx) return
         try { mediaPlayer?.release() } catch (_: Exception) {}
         mediaPlayer = null
+        activeDirectUtteranceId = ""
         isSpeaking = false
         speakingIndex = -1
 
         setVideoRate(1.0f)
-        val eng = cachedEngine[finishedIdx] ?: "edge"
-        listener.onEngineState(eng)
+        listener.onEngineState(if (googleTtsReady) "ready" else "error")
 
         val list = cues
         val nextIdx = finishedIdx + 1
@@ -477,6 +665,10 @@ class AudioCoordinator(
         } catch (_: Exception) {
         }
         mediaPlayer = null
+        if (activeDirectUtteranceId.isNotEmpty()) {
+            activeDirectUtteranceId = ""
+            try { googleTts?.stop() } catch (_: Exception) {}
+        }
         isSpeaking = false
         speakingIndex = -1
         if (restoreAll) {
@@ -488,7 +680,10 @@ class AudioCoordinator(
     private fun setVideoVolume(vol: Float) {
         val clamped = vol.coerceIn(0.0f, 1.0f)
         isDucked = clamped < 0.95f
-        listener.onVideoVolume(clamped)
+        if (abs(clamped - currentTargetVolume) > 0.01f) {
+            currentTargetVolume = clamped
+            listener.onVideoVolume(clamped)
+        }
     }
 
     private fun setVideoRate(rate: Float) {
@@ -501,12 +696,12 @@ class AudioCoordinator(
 
     private fun clearCacheFiles() {
         cachedFiles.clear()
-        cachedEngine.clear()
         synchronized(inFlight) { inFlight.clear() }
         cacheRoot.listFiles()?.forEach { try { it.delete() } catch (_: Exception) {} }
     }
 
     fun release() {
+        released = true
         stopPlaybackInternal(restoreAll = true)
         clearCacheFiles()
         worker.shutdownNow()
@@ -515,5 +710,6 @@ class AudioCoordinator(
             googleTts?.shutdown()
         } catch (_: Exception) {
         }
+        googleTts = null
     }
 }
