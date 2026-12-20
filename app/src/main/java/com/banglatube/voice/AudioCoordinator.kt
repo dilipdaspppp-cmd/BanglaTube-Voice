@@ -42,6 +42,7 @@ class AudioCoordinator(
     @Volatile private var cues: List<Cue> = emptyList()
     @Volatile private var currentVideoId: String = ""
     @Volatile private var sessionToken: Int = 0
+    @Volatile private var latestVideoTime: Double = 0.0
 
     private val cachedFiles = ConcurrentHashMap<Int, File>()
     private val inFlight = mutableSetOf<Int>()
@@ -193,8 +194,8 @@ class AudioCoordinator(
             mainHandler.post {
                 if (cues.isNotEmpty() && prefs.readerEnabled) {
                     listener.onEngineState("ready")
-                    val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                    prefetchAround(idx)
+                    val idx = findPrefetchStartIndex(currentRefTime())
+                    if (idx >= 0) prefetchAround(idx)
                 } else {
                     listener.onEngineState("idle")
                 }
@@ -220,8 +221,11 @@ class AudioCoordinator(
         }
     }
 
+    private fun currentRefTime(): Double = if (lastTickTime >= 0.0) lastTickTime else latestVideoTime
+
     fun getTtsStatusSummary(): String = ttsStatusMessage
     fun isTtsReady(): Boolean = googleTtsReady
+    fun getLatestVideoTime(): Double = latestVideoTime
 
     fun getBanglaVoiceOptions(): List<Pair<String, String>> {
         val out = mutableListOf("" to "অটো (সেরা বাংলা কণ্ঠ)")
@@ -260,7 +264,7 @@ class AudioCoordinator(
         invalidateVoiceCache()
     }
 
-    fun clearForNewVideo(videoId: String) {
+    fun clearForNewVideo(videoId: String, preserveTime: Boolean = false) {
         mainHandler.post {
             sessionToken++
             currentVideoId = videoId
@@ -271,6 +275,9 @@ class AudioCoordinator(
             isDucked = false
             lastPlayedIndex = -1
             lastTickTime = -1.0
+            if (!preserveTime) {
+                latestVideoTime = 0.0
+            }
             listener.onSubtitleDisplay("")
             listener.onEngineState(if (googleTtsReady) "idle" else "error")
         }
@@ -287,8 +294,8 @@ class AudioCoordinator(
             if (newCues.isNotEmpty() && prefs.readerEnabled) {
                 if (googleTtsReady) {
                     listener.onEngineState("ready")
-                    val startIdx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                    prefetchAround(startIdx)
+                    val startIdx = findPrefetchStartIndex(currentRefTime())
+                    if (startIdx >= 0) prefetchAround(startIdx)
                 } else {
                     listener.onEngineState("error")
                 }
@@ -298,12 +305,40 @@ class AudioCoordinator(
         }
     }
 
+    fun updateTranslatedBatch(videoId: String, updates: Map<Int, Pair<String, String>>) {
+        mainHandler.post {
+            if (released || videoId != currentVideoId || cues.isEmpty()) return@post
+            val updated = cues.toMutableList()
+            var changed = false
+            for ((idx, pair) in updates) {
+                if (idx in updated.indices) {
+                    val old = updated[idx]
+                    updated[idx] = Cue(old.start, old.end, pair.first, pair.second, old.slotEnd, true)
+                    cachedFiles.remove(idx)?.delete()
+                    changed = true
+                }
+            }
+            if (changed) {
+                cues = updated
+                if (prefs.readerEnabled && googleTtsReady) {
+                    listener.onEngineState("ready")
+                    val curIdx = findPrefetchStartIndex(currentRefTime())
+                    if (curIdx >= 0) prefetchAround(curIdx)
+                }
+            }
+        }
+    }
+
     fun reNormalizeCues(customWords: Map<String, String>) {
         mainHandler.post {
             if (cues.isEmpty()) return@post
             cues = cues.map { c ->
-                val spoken = BanglaNormalizer.normalize(c.displayText, customWords).ifBlank { c.spokenText }
-                Cue(c.start, c.end, c.displayText, spoken, c.slotEnd)
+                if (!c.readyToSpeak) {
+                    c
+                } else {
+                    val spoken = BanglaNormalizer.normalize(c.displayText, customWords).ifBlank { c.spokenText }
+                    Cue(c.start, c.end, c.displayText, spoken, c.slotEnd, true)
+                }
             }
             invalidateVoiceCache()
         }
@@ -316,8 +351,8 @@ class AudioCoordinator(
             clearCacheFiles()
             lastPlayedIndex = -1
             if (cues.isNotEmpty() && prefs.readerEnabled && googleTtsReady) {
-                val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                prefetchAround(idx)
+                val idx = findPrefetchStartIndex(currentRefTime())
+                if (idx >= 0) prefetchAround(idx)
             }
         }
     }
@@ -331,8 +366,8 @@ class AudioCoordinator(
             } else if (cues.isNotEmpty()) {
                 lastPlayedIndex = -1
                 if (googleTtsReady) {
-                    val idx = findCueIndexForTime(maxOf(0.0, lastTickTime)).coerceAtLeast(0)
-                    prefetchAround(idx)
+                    val idx = findPrefetchStartIndex(currentRefTime())
+                    if (idx >= 0) prefetchAround(idx)
                     listener.onEngineState("ready")
                 } else {
                     listener.onEngineState("error")
@@ -342,6 +377,7 @@ class AudioCoordinator(
     }
 
     fun onVideoTick(videoId: String, currentTime: Double, isPaused: Boolean, isAd: Boolean) {
+        latestVideoTime = currentTime
         mainHandler.post {
             if (released) return@post
             if (videoId.isNotEmpty() && currentVideoId.isNotEmpty() && videoId != currentVideoId) {
@@ -395,13 +431,16 @@ class AudioCoordinator(
 
             val idx = findCueIndexForTime(currentTime)
             if (idx >= 0) {
+                val cue = list[idx]
+                if (!cue.readyToSpeak) {
+                    return@post
+                }
                 if (!directSpeakMode) {
                     prefetchAround(idx)
                     pruneOldCache(idx)
                 }
 
                 if (!isSpeaking && idx != lastPlayedIndex) {
-                    val cue = list[idx]
                     if (directSpeakMode) {
                         playCueDirect(idx, cue, currentTime)
                     } else {
@@ -450,13 +489,21 @@ class AudioCoordinator(
         return -1
     }
 
+    private fun findPrefetchStartIndex(t: Double): Int {
+        val cur = findCueIndexForTime(t)
+        if (cur >= 0) return cur
+        return findNextCueIndex(t)
+    }
+
     private fun prefetchAround(centerIdx: Int) {
         if (directSpeakMode || !googleTtsReady) return
         val list = cues
         val token = sessionToken
         val end = minOf(list.size - 1, centerIdx + 4)
         for (i in centerIdx..end) {
-            ensureSynthesized(i, list[i], token)
+            if (list[i].readyToSpeak) {
+                ensureSynthesized(i, list[i], token)
+            }
         }
     }
 
@@ -472,7 +519,7 @@ class AudioCoordinator(
     }
 
     private fun ensureSynthesized(idx: Int, cue: Cue, token: Int) {
-        if (directSpeakMode || !googleTtsReady || cachedFiles.containsKey(idx)) return
+        if (!cue.readyToSpeak || directSpeakMode || !googleTtsReady || cachedFiles.containsKey(idx)) return
         synchronized(inFlight) {
             if (inFlight.contains(idx)) return
             inFlight.add(idx)
