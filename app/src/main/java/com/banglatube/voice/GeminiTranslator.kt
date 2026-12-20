@@ -1,8 +1,10 @@
 package com.banglatube.voice
 
+import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -11,7 +13,10 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
-class GeminiTranslator(private val prefs: PrefsStore) {
+class GeminiTranslator(
+    context: Context,
+    private val prefs: PrefsStore
+) {
 
     interface Callback {
         fun onBatchTranslated(videoId: String, updates: Map<Int, Pair<String, String>>)
@@ -19,6 +24,7 @@ class GeminiTranslator(private val prefs: PrefsStore) {
     }
 
     companion object {
+        private const val MAX_CACHED_VIDEOS = 15
         private const val SYSTEM_PROMPT =
             "You are a fast, natural Bengali (Bangla) subtitle translator for YouTube videos. " +
             "Translate each numbered line into clear, natural spoken Bengali suitable for text-to-speech. " +
@@ -32,18 +38,134 @@ class GeminiTranslator(private val prefs: PrefsStore) {
         )
     }
 
+    private val transCacheDir = File(context.applicationContext.filesDir, "btv_trans_cache").apply { mkdirs() }
+    private val cacheFileLock = Any()
+
     private val translationExecutor = Executors.newSingleThreadExecutor()
     private val checkExecutor = Executors.newSingleThreadExecutor()
     private val generation = AtomicInteger(0)
     private val checkGen = AtomicInteger(0)
     private val keyCooldownUntil = LongArray(4) // 1..3
     private val lineRe = Regex("^\\s*\\[(\\d+)\\]\\s*(.+)$")
+    private val safeFileRe = Regex("[^A-Za-z0-9_-]")
+    private val stateLock = Any()
+
+    private var activeVideoId = ""
+    private var activeCues: List<Cue> = emptyList()
+    private var activeCustomWords: Map<String, String> = emptyMap()
+    private var activeCallback: Callback? = null
+    private val translatedIndices = mutableSetOf<Int>()
+    private val attemptedIndices = mutableSetOf<Int>()
+    private var workerRunning = false
+    private var activeWorkerGen = 0
+    private var pendingStartIdx = -1
+    private var consecutiveFail = 0
+    private var cooldownUntilMs = 0L
 
     @Volatile private var currentKeySlot = 1
     @Volatile private var shutdownFlag = false
 
-    fun cancelAll() {
+    private fun cacheFileFor(videoId: String): File {
+        val safe = safeFileRe.replace(videoId, "_").take(64).ifBlank { "vid" }
+        return File(transCacheDir, "$safe.json")
+    }
+
+    fun loadCachedTranslations(videoId: String): Map<String, String> {
+        if (videoId.isBlank()) return emptyMap()
+        synchronized(cacheFileLock) {
+            val f = cacheFileFor(videoId)
+            if (!f.exists()) return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            try {
+                val obj = JSONObject(f.readText(Charsets.UTF_8))
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+                }
+                f.setLastModified(System.currentTimeMillis())
+            } catch (_: Exception) {
+            }
+            return out
+        }
+    }
+
+    private fun saveCachedTranslations(videoId: String, entries: Map<String, String>) {
+        if (videoId.isBlank() || entries.isEmpty()) return
+        synchronized(cacheFileLock) {
+            try {
+                transCacheDir.mkdirs()
+                val f = cacheFileFor(videoId)
+                val obj = if (f.exists()) {
+                    try { JSONObject(f.readText(Charsets.UTF_8)) } catch (_: Exception) { JSONObject() }
+                } else {
+                    JSONObject()
+                }
+                for ((src, dst) in entries) {
+                    if (src.isNotBlank() && dst.isNotBlank()) {
+                        obj.put(src, dst)
+                    }
+                }
+                f.writeText(obj.toString(), Charsets.UTF_8)
+                f.setLastModified(System.currentTimeMillis())
+                pruneOldCacheFilesLocked()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun pruneOldCacheFilesLocked() {
+        val files = transCacheDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") } ?: return
+        if (files.size <= MAX_CACHED_VIDEOS) return
+        val sorted = files.sortedByDescending { it.lastModified() }
+        for (i in MAX_CACHED_VIDEOS until sorted.size) {
+            try { sorted[i].delete() } catch (_: Exception) {}
+        }
+    }
+
+    fun getCachedVideoCount(): Int {
+        synchronized(cacheFileLock) {
+            return transCacheDir.listFiles()?.count { it.isFile && it.name.endsWith(".json") } ?: 0
+        }
+    }
+
+    fun clearTranslationCache(): Int {
+        synchronized(cacheFileLock) {
+            val files = transCacheDir.listFiles()?.filter { it.isFile && it.name.endsWith(".json") } ?: return 0
+            var removed = 0
+            for (f in files) {
+                if (try { f.delete() } catch (_: Exception) { false }) removed++
+            }
+            return removed
+        }
+    }
+
+    fun resetForVideo(videoId: String) {
         generation.incrementAndGet()
+        synchronized(stateLock) {
+            activeVideoId = videoId
+            activeCues = emptyList()
+            activeCallback = null
+            translatedIndices.clear()
+            attemptedIndices.clear()
+            pendingStartIdx = -1
+            workerRunning = false
+            consecutiveFail = 0
+            cooldownUntilMs = 0L
+        }
+    }
+
+    fun pauseTranslation() {
+        generation.incrementAndGet()
+        synchronized(stateLock) {
+            pendingStartIdx = -1
+            workerRunning = false
+        }
+    }
+
+    fun cancelAll() {
+        pauseTranslation()
     }
 
     fun cancelChecks() {
@@ -55,9 +177,194 @@ class GeminiTranslator(private val prefs: PrefsStore) {
             keyCooldownUntil[i] = 0L
         }
         currentKeySlot = 1
+        synchronized(stateLock) {
+            consecutiveFail = 0
+            cooldownUntilMs = 0L
+            attemptedIndices.clear()
+        }
     }
 
     fun getSelectedModelName(): String = prefs.geminiModel
+
+    fun requestWindowTranslation(
+        videoId: String,
+        cues: List<Cue>,
+        startCueIndex: Int,
+        customWords: Map<String, String>,
+        callback: Callback
+    ) {
+        if (shutdownFlag || videoId.isBlank() || cues.isEmpty()) return
+        if (prefs.getGeminiKeys().isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        var shouldLaunch = false
+        var myGen = 0
+
+        synchronized(stateLock) {
+            if (now < cooldownUntilMs) return
+            if (activeVideoId != videoId) {
+                activeVideoId = videoId
+                translatedIndices.clear()
+                attemptedIndices.clear()
+                consecutiveFail = 0
+                cooldownUntilMs = 0L
+            }
+            activeCues = cues
+            activeCustomWords = customWords
+            activeCallback = callback
+
+            val total = cues.size
+            val safeStart = startCueIndex.coerceIn(0, total - 1)
+            val lookEnd = minOf(total - 1, safeStart + 6)
+            var needsWork = false
+            for (i in safeStart..lookEnd) {
+                if (i !in translatedIndices && i !in attemptedIndices && !cues[i].readyToSpeak) {
+                    needsWork = true
+                    break
+                }
+            }
+            if (!needsWork) return
+
+            pendingStartIdx = safeStart
+            if (!workerRunning) {
+                myGen = generation.get()
+                activeWorkerGen = myGen
+                workerRunning = true
+                shouldLaunch = true
+            }
+        }
+
+        if (shouldLaunch) {
+            translationExecutor.execute {
+                runWindowLoop(videoId, myGen)
+            }
+        }
+    }
+
+    private fun runWindowLoop(videoId: String, myGen: Int) {
+        try {
+            while (true) {
+                var cuesSnap: List<Cue> = emptyList()
+                var customSnap: Map<String, String> = emptyMap()
+                var cbSnap: Callback? = null
+                var linesToSend: List<Pair<Int, String>> = emptyList()
+
+                synchronized(stateLock) {
+                    if (shutdownFlag || myGen != generation.get() || activeVideoId != videoId || pendingStartIdx < 0) {
+                        if (activeWorkerGen == myGen) workerRunning = false
+                        return
+                    }
+                    if (System.currentTimeMillis() < cooldownUntilMs) {
+                        pendingStartIdx = -1
+                        if (activeWorkerGen == myGen) workerRunning = false
+                        return
+                    }
+
+                    val startIdx = pendingStartIdx
+                    pendingStartIdx = -1
+                    cuesSnap = activeCues
+                    customSnap = activeCustomWords
+                    cbSnap = activeCallback
+
+                    val total = cuesSnap.size
+                    if (total == 0) return
+
+                    val safeStart = startIdx.coerceIn(0, total - 1)
+                    val lookEnd = minOf(total - 1, safeStart + 6)
+                    var firstMissing = -1
+                    for (i in safeStart..lookEnd) {
+                        if (i !in translatedIndices && i !in attemptedIndices && !cuesSnap[i].readyToSpeak) {
+                            firstMissing = i
+                            break
+                        }
+                    }
+                    if (firstMissing < 0) {
+                        if (pendingStartIdx >= 0) return@synchronized
+                        if (activeWorkerGen == myGen) workerRunning = false
+                        return
+                    }
+
+                    val batchSize = if (translatedIndices.isEmpty()) 10 else 16
+                    val picked = mutableListOf<Pair<Int, String>>()
+                    var idx = firstMissing
+                    while (idx < total && picked.size < batchSize) {
+                        if (idx !in translatedIndices && idx !in attemptedIndices && !cuesSnap[idx].readyToSpeak) {
+                            picked.add(idx to cuesSnap[idx].displayText)
+                        }
+                        idx++
+                    }
+                    linesToSend = picked
+                }
+
+                if (linesToSend.isEmpty() || cbSnap == null) continue
+
+                val batchRes = translateBatchWithRotation(linesToSend, cbSnap!!)
+                if (shutdownFlag || myGen != generation.get()) return
+
+                if (batchRes.modelBroken) {
+                    synchronized(stateLock) {
+                        cooldownUntilMs = System.currentTimeMillis() + 3_600_000L
+                        pendingStartIdx = -1
+                        if (activeWorkerGen == myGen) workerRunning = false
+                    }
+                    return
+                }
+
+                val translated = batchRes.translations
+                if (translated != null && translated.isNotEmpty()) {
+                    val updates = LinkedHashMap<Int, Pair<String, String>>()
+                    val origByIdx = linesToSend.toMap()
+                    val cachePairs = LinkedHashMap<String, String>()
+                    for ((idx, bnRaw) in translated) {
+                        val cleanBn = bnRaw.trim()
+                        if (cleanBn.isNotEmpty()) {
+                            val spoken = BanglaNormalizer.normalize(cleanBn, customSnap).ifBlank { cleanBn }
+                            updates[idx] = cleanBn to spoken
+                            val orig = origByIdx[idx]
+                            if (!orig.isNullOrBlank()) {
+                                cachePairs[orig] = cleanBn
+                            }
+                        }
+                    }
+                    synchronized(stateLock) {
+                        consecutiveFail = 0
+                        if (activeVideoId == videoId) {
+                            // কোনো লাইন মডেল স্কিপ করলেও যেন বারবার রিকোয়েস্ট না যায়
+                            for ((sentIdx, _) in linesToSend) {
+                                attemptedIndices.add(sentIdx)
+                            }
+                            translatedIndices.addAll(updates.keys)
+                        }
+                    }
+                    if (cachePairs.isNotEmpty()) {
+                        saveCachedTranslations(videoId, cachePairs)
+                    }
+                    if (updates.isNotEmpty()) {
+                        cbSnap!!.onBatchTranslated(videoId, updates)
+                    }
+                } else {
+                    var hitLimit = false
+                    synchronized(stateLock) {
+                        consecutiveFail++
+                        if (consecutiveFail >= 2) {
+                            cooldownUntilMs = System.currentTimeMillis() + 30_000L
+                            pendingStartIdx = -1
+                            hitLimit = true
+                        }
+                    }
+                    if (hitLimit) {
+                        cbSnap!!.onStatusNotice("সব Gemini API Key-এর লিমিট শেষ বা নেটওয়ার্ক সমস্যা — কিছুক্ষণ পর আবার চেষ্টা করুন")
+                    }
+                }
+            }
+        } finally {
+            synchronized(stateLock) {
+                if (activeWorkerGen == myGen) {
+                    workerRunning = false
+                }
+            }
+        }
+    }
 
     fun fetchTextModels(onDone: (Boolean, List<String>, String) -> Unit) {
         val keys = prefs.getGeminiKeys()
@@ -183,6 +490,7 @@ class GeminiTranslator(private val prefs: PrefsStore) {
             for ((slot, key) in keys) {
                 if (shutdownFlag || myCheck != checkGen.get()) return@execute
                 val t0 = System.currentTimeMillis()
+                prefs.incrementApiUsage(slot)
                 val res = executeHttpRequest(cleanModel, key, "[0] Hello")
                 val ms = System.currentTimeMillis() - t0
                 if (shutdownFlag || myCheck != checkGen.get()) return@execute
@@ -219,75 +527,6 @@ class GeminiTranslator(private val prefs: PrefsStore) {
         }
     }
 
-    fun translateVideoCues(
-        videoId: String,
-        cues: List<Cue>,
-        startCueIndex: Int,
-        customWords: Map<String, String>,
-        callback: Callback
-    ) {
-        val keys = prefs.getGeminiKeys()
-        if (keys.isEmpty()) {
-            callback.onStatusNotice("বাংলা অনুবাদের জন্য ⚙ সেটিংস থেকে Gemini API Key বসান")
-            return
-        }
-
-        val myGen = generation.incrementAndGet()
-        translationExecutor.execute {
-            val total = cues.size
-            if (total == 0 || myGen != generation.get() || shutdownFlag) return@execute
-
-            val order = mutableListOf<Int>()
-            val safeStart = startCueIndex.coerceIn(0, total - 1)
-            for (i in safeStart until total) order.add(i)
-            for (i in 0 until safeStart) order.add(i)
-
-            var cursor = 0
-            var batchNum = 0
-            var consecutiveFail = 0
-
-            while (cursor < order.size) {
-                if (myGen != generation.get() || shutdownFlag) return@execute
-                val batchSize = if (batchNum == 0) 10 else 25
-                val end = minOf(order.size, cursor + batchSize)
-                val indices = order.subList(cursor, end)
-                cursor = end
-                batchNum++
-
-                val linesToSend = indices.map { idx -> idx to cues[idx].displayText }
-                val batchRes = translateBatchWithRotation(linesToSend, callback)
-
-                if (myGen != generation.get() || shutdownFlag) return@execute
-
-                if (batchRes.modelBroken) {
-                    return@execute
-                }
-
-                val translated = batchRes.translations
-                if (translated != null && translated.isNotEmpty()) {
-                    consecutiveFail = 0
-                    val updates = LinkedHashMap<Int, Pair<String, String>>()
-                    for ((idx, bnRaw) in translated) {
-                        val cleanBn = bnRaw.trim()
-                        if (cleanBn.isNotEmpty()) {
-                            val spoken = BanglaNormalizer.normalize(cleanBn, customWords).ifBlank { cleanBn }
-                            updates[idx] = cleanBn to spoken
-                        }
-                    }
-                    if (updates.isNotEmpty()) {
-                        callback.onBatchTranslated(videoId, updates)
-                    }
-                } else {
-                    consecutiveFail++
-                    if (consecutiveFail >= 2) {
-                        callback.onStatusNotice("সব Gemini API Key-এর লিমিট শেষ বা নেটওয়ার্ক সমস্যা — ১ মিনিট পর Reload চাপুন")
-                        return@execute
-                    }
-                }
-            }
-        }
-    }
-
     private data class BatchOutcome(
         val translations: Map<Int, String>?,
         val modelBroken: Boolean = false
@@ -320,6 +559,7 @@ class GeminiTranslator(private val prefs: PrefsStore) {
         for (attemptIdx in candidates.indices) {
             val (slot, key) = candidates[attemptIdx]
             currentKeySlot = slot
+            prefs.incrementApiUsage(slot)
             val res = executeHttpRequest(model, key, prompt)
 
             if (res.ok) {
@@ -344,6 +584,7 @@ class GeminiTranslator(private val prefs: PrefsStore) {
                 }
             } else if (res.code == 500 || res.code == 503) {
                 try { Thread.sleep(1000) } catch (_: Exception) {}
+                prefs.incrementApiUsage(slot)
                 val retry = executeHttpRequest(model, key, prompt)
                 if (retry.ok) {
                     val parsed = parseNumberedOutput(retry.text, items)
