@@ -31,6 +31,7 @@ class AudioCoordinator(
         fun onVideoVolume(volume: Float)
         fun onVideoRate(rate: Float)
         fun onTtsStatus(ready: Boolean, message: String)
+        fun onNeedTranslation(videoId: String, aroundCueIndex: Int)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -56,6 +57,8 @@ class AudioCoordinator(
     private var lastPlayedIndex = -1
     private var speakingIndex = -1
     private var adPaused = false
+    private var lastTransReqIdx = -1
+    private var lastTransReqMs = 0L
 
     private var googleTts: TextToSpeech? = null
     @Volatile private var googleTtsReady = false
@@ -192,7 +195,7 @@ class AudioCoordinator(
             ttsStatusMessage = "Google TTS প্রস্তুত$countInfo"
             listener.onTtsStatus(true, ttsStatusMessage)
             mainHandler.post {
-                if (cues.isNotEmpty() && prefs.readerEnabled) {
+                if (cues.any { it.readyToSpeak } && prefs.readerEnabled) {
                     listener.onEngineState("ready")
                     val idx = findPrefetchStartIndex(currentRefTime())
                     if (idx >= 0) prefetchAround(idx)
@@ -275,6 +278,8 @@ class AudioCoordinator(
             isDucked = false
             lastPlayedIndex = -1
             lastTickTime = -1.0
+            lastTransReqIdx = -1
+            lastTransReqMs = 0L
             if (!preserveTime) {
                 latestVideoTime = 0.0
             }
@@ -291,7 +296,10 @@ class AudioCoordinator(
             stopPlaybackInternal(restoreAll = true)
             clearCacheFiles()
             lastPlayedIndex = -1
-            if (newCues.isNotEmpty() && prefs.readerEnabled) {
+            lastTransReqIdx = -1
+            lastTransReqMs = 0L
+            val anyReady = newCues.any { it.readyToSpeak }
+            if (anyReady && prefs.readerEnabled) {
                 if (googleTtsReady) {
                     listener.onEngineState("ready")
                     val startIdx = findPrefetchStartIndex(currentRefTime())
@@ -350,7 +358,7 @@ class AudioCoordinator(
             stopPlaybackInternal(restoreAll = true)
             clearCacheFiles()
             lastPlayedIndex = -1
-            if (cues.isNotEmpty() && prefs.readerEnabled && googleTtsReady) {
+            if (cues.any { it.readyToSpeak } && prefs.readerEnabled && googleTtsReady) {
                 val idx = findPrefetchStartIndex(currentRefTime())
                 if (idx >= 0) prefetchAround(idx)
             }
@@ -363,7 +371,7 @@ class AudioCoordinator(
                 stopPlaybackInternal(restoreAll = true)
                 listener.onSubtitleDisplay("")
                 listener.onEngineState("idle")
-            } else if (cues.isNotEmpty()) {
+            } else if (cues.any { it.readyToSpeak }) {
                 lastPlayedIndex = -1
                 if (googleTtsReady) {
                     val idx = findPrefetchStartIndex(currentRefTime())
@@ -402,7 +410,8 @@ class AudioCoordinator(
             } else if (adPaused) {
                 adPaused = false
                 lastPlayedIndex = -1
-                listener.onEngineState(if (googleTtsReady) "ready" else "error")
+                val anyReady = cues.any { it.readyToSpeak }
+                listener.onEngineState(if (!googleTtsReady) "error" else if (anyReady) "ready" else "idle")
             }
 
             if (isPaused) {
@@ -421,13 +430,36 @@ class AudioCoordinator(
             }
 
             val list = cues
-            if (list.isEmpty() || !googleTtsReady) return@post
+            if (list.isEmpty()) return@post
 
             if (lastTickTime >= 0.0 && abs(currentTime - lastTickTime) > 1.8) {
                 stopPlaybackInternal(restoreAll = true)
                 lastPlayedIndex = -1
+                lastTransReqIdx = -1
             }
             lastTickTime = currentTime
+
+            val lookStart = findPrefetchStartIndex(currentTime)
+            if (lookStart >= 0) {
+                val lookEnd = minOf(list.size - 1, lookStart + 6)
+                var hasUntranslated = false
+                for (i in lookStart..lookEnd) {
+                    if (!list[i].readyToSpeak) {
+                        hasUntranslated = true
+                        break
+                    }
+                }
+                if (hasUntranslated) {
+                    val now = System.currentTimeMillis()
+                    if (lookStart != lastTransReqIdx || (now - lastTransReqMs) >= 1200L) {
+                        lastTransReqIdx = lookStart
+                        lastTransReqMs = now
+                        listener.onNeedTranslation(currentVideoId, lookStart)
+                    }
+                }
+            }
+
+            if (!googleTtsReady) return@post
 
             val idx = findCueIndexForTime(currentTime)
             if (idx >= 0) {
@@ -634,7 +666,7 @@ class AudioCoordinator(
             listener.onSubtitleDisplay(if (prefs.subtitleOverlayEnabled) cue.displayText else "")
 
             try {
-                mp.playbackParams = mp.playbackParams.setSpeed(voiceSpeed).setPitch(1.0f)
+                mp.playbackParams = mp.playbackParams.setSpeed(voiceSpeed).setPitch(prefs.voicePitch)
             } catch (_: Exception) {
             }
             if (!mp.isPlaying) {
@@ -670,7 +702,7 @@ class AudioCoordinator(
 
         try {
             tts.setSpeechRate(voiceSpeed)
-            tts.setPitch(1.0f)
+            tts.setPitch(prefs.voicePitch)
             val params = Bundle().apply {
                 putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, uid)
             }
