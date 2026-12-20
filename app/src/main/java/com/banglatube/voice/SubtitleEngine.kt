@@ -7,7 +7,8 @@ data class Cue(
     val end: Double,
     val displayText: String,
     val spokenText: String,
-    var slotEnd: Double = end
+    var slotEnd: Double = end,
+    val readyToSpeak: Boolean = true
 )
 
 private data class RawCue(val start: Double, val end: Double, val text: String)
@@ -23,6 +24,24 @@ object SubtitleEngine {
     private val SENTENCE_END_RE = Regex("[।.?!؟…\"'”’)\\]]\\s*$")
     private val DEC_ENTITY_RE = Regex("&#(\\d+);")
     private val HEX_ENTITY_RE = Regex("&#x([0-9a-fA-F]+);")
+
+    fun isMostlyBangla(cues: List<Cue>): Boolean {
+        if (cues.isEmpty()) return false
+        var bnChars = 0
+        var totalLetters = 0
+        val sampleLimit = minOf(cues.size, 25)
+        for (i in 0 until sampleLimit) {
+            for (ch in cues[i].displayText) {
+                if (ch in '\u0980'..'\u09FF') {
+                    bnChars++
+                    totalLetters++
+                } else if (ch.isLetter()) {
+                    totalLetters++
+                }
+            }
+        }
+        return totalLetters > 0 && (bnChars.toDouble() / totalLetters.toDouble()) >= 0.35
+    }
 
     fun parseJson3(payload: String, customWords: Map<String, String>): List<Cue> {
         val raw = mutableListOf<RawCue>()
@@ -190,7 +209,7 @@ object SubtitleEngine {
         for (m in merged) {
             val spoken = BanglaNormalizer.normalize(m.text, customWords)
             if (spoken.isNotBlank()) {
-                result.add(Cue(m.start, m.end, m.text, spoken, m.end))
+                result.add(Cue(m.start, m.end, m.text, spoken, m.end, true))
             }
         }
 
