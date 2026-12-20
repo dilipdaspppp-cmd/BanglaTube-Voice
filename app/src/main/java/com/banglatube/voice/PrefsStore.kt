@@ -10,6 +10,17 @@ class PrefsStore(context: Context) {
     private val sp = context.getSharedPreferences("banglatube_voice_prefs", Context.MODE_PRIVATE)
 
     companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
+
+        val DEFAULT_MODEL_LIST = listOf(
+            "gemini-3.1-flash-lite-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash"
+        )
+
         private val DEFAULT_CUSTOM_WORDS = linkedMapOf(
             "Grock" to "গ্রক",
             "Grok" to "গ্রক",
@@ -26,6 +37,69 @@ class PrefsStore(context: Context) {
     var voiceName: String
         get() = sp.getString("google_voice_name", "") ?: ""
         set(v) = sp.edit().putString("google_voice_name", v).apply()
+
+    var geminiModel: String
+        get() = (sp.getString("gemini_model", DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL).trim()
+            .ifBlank { DEFAULT_GEMINI_MODEL }
+        set(v) = sp.edit().putString("gemini_model", v.trim().ifBlank { DEFAULT_GEMINI_MODEL }).apply()
+
+    var geminiKey1: String
+        get() = (sp.getString("gemini_key_1", "") ?: "").trim()
+        set(v) = sp.edit().putString("gemini_key_1", v.trim()).apply()
+
+    var geminiKey2: String
+        get() = (sp.getString("gemini_key_2", "") ?: "").trim()
+        set(v) = sp.edit().putString("gemini_key_2", v.trim()).apply()
+
+    var geminiKey3: String
+        get() = (sp.getString("gemini_key_3", "") ?: "").trim()
+        set(v) = sp.edit().putString("gemini_key_3", v.trim()).apply()
+
+    fun getGeminiKeys(): List<Pair<Int, String>> {
+        val out = mutableListOf<Pair<Int, String>>()
+        val k1 = geminiKey1
+        val k2 = geminiKey2
+        val k3 = geminiKey3
+        if (k1.isNotEmpty()) out.add(1 to k1)
+        if (k2.isNotEmpty()) out.add(2 to k2)
+        if (k3.isNotEmpty()) out.add(3 to k3)
+        return out
+    }
+
+    fun getCachedModels(): MutableList<String> {
+        val raw = sp.getString("gemini_models_json", null)
+        val out = mutableListOf<String>()
+        if (!raw.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val m = arr.optString(i, "").trim()
+                    if (m.isNotEmpty() && !out.contains(m)) out.add(m)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (out.isEmpty()) {
+            out.addAll(DEFAULT_MODEL_LIST)
+        }
+        val cur = geminiModel
+        if (cur.isNotBlank() && !out.contains(cur)) {
+            out.add(0, cur)
+        }
+        return out
+    }
+
+    fun saveCachedModels(models: List<String>) {
+        val arr = JSONArray()
+        val seen = LinkedHashSet<String>()
+        for (m in models) {
+            val clean = m.trim()
+            if (clean.isNotEmpty() && seen.add(clean)) {
+                arr.put(clean)
+            }
+        }
+        sp.edit().putString("gemini_models_json", arr.toString()).apply()
+    }
 
     var baseSpeed: Float
         get() = sp.getFloat("base_speed", 1.0f).coerceIn(0.85f, 1.35f)
