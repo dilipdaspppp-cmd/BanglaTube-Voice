@@ -36,12 +36,15 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.Locale
@@ -53,6 +56,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         private const val REQ_PICK_SRT = 2001
         private const val REQ_NOTIF_PERM = 2002
         private const val HOME_URL = "https://m.youtube.com"
+        private const val NOTICE_DURATION_MS = 6000L
     }
 
     private lateinit var prefs: PrefsStore
@@ -63,6 +67,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     private lateinit var webView: BackgroundWebView
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var subtitleOverlay: TextView
+    private lateinit var noticeBanner: TextView
     private lateinit var floatingPill: LinearLayout
     private lateinit var statusDot: View
     private lateinit var pillToggleText: TextView
@@ -70,11 +75,21 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var backCallbackObj: Any? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var hideNoticeRunnable: Runnable? = null
+    private var secondToastRunnable: Runnable? = null
+    private var activeToast: Toast? = null
+    private var noticeSeq = 0
+    private var openDialogCount = 0
 
     @Volatile private var currentVideoId: String = ""
     @Volatile private var currentPageTitle: String = "YouTube"
     @Volatile private var currentPageUrl: String = HOME_URL
     @Volatile private var lastLoadedSig: String = ""
+    @Volatile private var geminiEnabledForCurrentVideo: Boolean = false
+    @Volatile private var currentRawCues: List<Cue> = emptyList()
     private var manualSrtLoadedForVideo: String = ""
     private var isExiting: Boolean = false
 
@@ -86,20 +101,23 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
         prefs = PrefsStore(this)
         coordinator = AudioCoordinator(this, prefs, this)
-        translator = GeminiTranslator(prefs)
+        translator = GeminiTranslator(this, prefs)
         PlaybackKeepAliveService.onExitRequested = { exitAppCompletely() }
 
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
         subtitleOverlay = findViewById(R.id.subtitleOverlay)
+        noticeBanner = findViewById(R.id.noticeBanner)
         floatingPill = findViewById(R.id.floatingPill)
         statusDot = findViewById(R.id.statusDot)
         pillToggleText = findViewById(R.id.pillToggleText)
         pillSettingsBtn = findViewById(R.id.pillSettingsBtn)
 
+        setupNoticeBanner()
         setupWebView()
         setupFloatingPill()
+        registerSystemBackHandler()
         updatePillUi()
         requestNotifPermissionIfNeeded()
 
@@ -107,12 +125,132 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         webView.loadUrl(sharedUrl ?: HOME_URL)
     }
 
+    private fun setupNoticeBanner() {
+        val gd = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = 14f * resources.displayMetrics.density
+            setColor(Color.parseColor("#EE1E1E1E"))
+            setStroke((1f * resources.displayMetrics.density).toInt().coerceAtLeast(1), Color.parseColor("#77FFFFFF"))
+        }
+        noticeBanner.background = gd
+        noticeBanner.setOnClickListener {
+            hideNoticeRunnable?.let { mainHandler.removeCallbacks(it) }
+            noticeBanner.visibility = View.GONE
+        }
+    }
+
+    private fun showNotice(message: String, durationMs: Long = NOTICE_DURATION_MS) {
+        if (isExiting || message.isBlank()) return
+        runOnUiThread {
+            if (isExiting) return@runOnUiThread
+            noticeSeq++
+            val mySeq = noticeSeq
+
+            hideNoticeRunnable?.let { mainHandler.removeCallbacks(it) }
+            secondToastRunnable?.let { mainHandler.removeCallbacks(it) }
+
+            noticeBanner.text = message
+            noticeBanner.visibility = View.VISIBLE
+            noticeBanner.bringToFront()
+
+            val hideR = Runnable {
+                if (mySeq == noticeSeq) {
+                    noticeBanner.visibility = View.GONE
+                }
+            }
+            hideNoticeRunnable = hideR
+            mainHandler.postDelayed(hideR, durationMs)
+
+            // কোনো ডায়ালগ খোলা থাকলে ওপর দিয়েও ৬ সেকেন্ড পর্যন্ত স্পষ্টভাবে দেখানো
+            if (openDialogCount > 0) {
+                try { activeToast?.cancel() } catch (_: Exception) {}
+                val t1 = Toast.makeText(this, message, Toast.LENGTH_LONG)
+                activeToast = t1
+                t1.show()
+                if (durationMs >= 5000L) {
+                    val r2 = Runnable {
+                        if (!isExiting && mySeq == noticeSeq && openDialogCount > 0) {
+                            try { activeToast?.cancel() } catch (_: Exception) {}
+                            val t2 = Toast.makeText(this, message, Toast.LENGTH_SHORT)
+                            activeToast = t2
+                            t2.show()
+                        }
+                    }
+                    secondToastRunnable = r2
+                    mainHandler.postDelayed(r2, 3200L)
+                }
+            }
+        }
+    }
+
+    private fun showTrackedDialog(dialog: AlertDialog, extraOnDismiss: (() -> Unit)? = null) {
+        openDialogCount++
+        dialog.setOnDismissListener {
+            openDialogCount = (openDialogCount - 1).coerceAtLeast(0)
+            extraOnDismiss?.invoke()
+        }
+        dialog.show()
+    }
+
+    private fun registerSystemBackHandler() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cb = OnBackInvokedCallback {
+                handleBackNavigation()
+            }
+            backCallbackObj = cb
+            try {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun isHomePageUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return true
+        return try {
+            val uri = Uri.parse(url)
+            val host = (uri.host ?: "").lowercase(Locale.ROOT)
+            if (!host.contains("youtube.com")) return false
+            val path = uri.path ?: ""
+            val hasVid = !uri.getQueryParameter("v").isNullOrBlank()
+            !hasVid && (path.isEmpty() || path == "/")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun handleBackNavigation() {
+        if (customView != null) {
+            webView.webChromeClient?.onHideCustomView()
+            return
+        }
+        val curUrl = webView.url ?: currentPageUrl
+        if (isHomePageUrl(curUrl)) {
+            showExitConfirmDialog()
+            return
+        }
+        if (webView.canGoBack()) {
+            val beforeUrl = curUrl
+            webView.goBack()
+            mainHandler.postDelayed({
+                if (!isExiting && (webView.url ?: currentPageUrl) == beforeUrl) {
+                    webView.loadUrl(HOME_URL)
+                }
+            }, 450)
+        } else {
+            webView.loadUrl(HOME_URL)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         val sharedUrl = extractSharedUrl(intent)
         if (!sharedUrl.isNullOrBlank()) {
             webView.loadUrl(sharedUrl)
-            Toast.makeText(this, "শেয়ার করা ইউটিউব ভিডিও খোলা হচ্ছে...", Toast.LENGTH_SHORT).show()
+            showNotice("শেয়ার করা ইউটিউব ভিডিও খোলা হচ্ছে...")
         }
     }
 
@@ -194,6 +332,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
                 floatingPill.bringToFront()
                 subtitleOverlay.bringToFront()
+                noticeBanner.bringToFront()
             }
 
             override fun onHideCustomView() {
@@ -250,19 +389,13 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         pillToggleText.setOnTouchListener(dragListener)
         pillSettingsBtn.setOnTouchListener(dragListener)
 
-        pillToggleText.setOnClickListener {
+        val openDropdown = View.OnClickListener {
             if (!dragging) {
-                val next = !prefs.readerEnabled
-                prefs.readerEnabled = next
-                updatePillUi()
-                coordinator.onReaderToggled(next)
-                Toast.makeText(
-                    this,
-                    if (next) "বাংলা ভয়েস চালু হয়েছে" else "বাংলা ভয়েস বন্ধ করা হয়েছে",
-                    Toast.LENGTH_SHORT
-                ).show()
+                showPillDropdown()
             }
         }
+        pillToggleText.setOnClickListener(openDropdown)
+        statusDot.setOnClickListener(openDropdown)
 
         pillSettingsBtn.setOnClickListener {
             if (!dragging) {
@@ -271,10 +404,118 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         }
     }
 
+    private fun triggerSubtitleReload() {
+        manualSrtLoadedForVideo = ""
+        lastLoadedSig = ""
+        currentRawCues = emptyList()
+        translator.resetForVideo(currentVideoId)
+        coordinator.clearForNewVideo(currentVideoId, preserveTime = true)
+        webView.evaluateJavascript("window.__btvForceReloadSubs && window.__btvForceReloadSubs();", null)
+        showNotice("সাবটাইটেল নতুন করে খোঁজা হচ্ছে...")
+    }
+
+    private fun showPillDropdown() {
+        val popup = PopupMenu(this, floatingPill)
+        val menu = popup.menu
+
+        val readerLabel = if (prefs.readerEnabled) {
+            "✅ বাংলা চালু  (বন্ধ করুন)"
+        } else {
+            "⬜ বাংলা বন্ধ  (চালু করুন)"
+        }
+        val geminiLabel = if (geminiEnabledForCurrentVideo) {
+            "🤖 Gemini অনুবাদ: চালু  (বন্ধ করুন)"
+        } else {
+            "⬜ Gemini অনুবাদ: বন্ধ  (চালু করুন)"
+        }
+
+        menu.add(0, 1, 0, readerLabel)
+        menu.add(0, 2, 1, geminiLabel)
+        menu.add(0, 3, 2, "🔄 সাবটাইটেল রিলোড করুন")
+
+        popup.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> {
+                    val next = !prefs.readerEnabled
+                    prefs.readerEnabled = next
+                    if (!next) {
+                        geminiEnabledForCurrentVideo = false
+                        translator.pauseTranslation()
+                    }
+                    syncReaderFlagToJs()
+                    updatePillUi()
+                    coordinator.onReaderToggled(next)
+                    showNotice(
+                        if (next) "বাংলা ভয়েস চালু হয়েছে" else "বাংলা ভয়েস ও অনুবাদ বন্ধ করা হয়েছে"
+                    )
+                    true
+                }
+                2 -> {
+                    toggleGeminiForCurrentVideo()
+                    true
+                }
+                3 -> {
+                    triggerSubtitleReload()
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun syncReaderFlagToJs() {
+        val rFlag = if (prefs.readerEnabled) "true" else "false"
+        webView.evaluateJavascript("window.__btvReaderOn = $rFlag;", null)
+    }
+
+    private fun toggleGeminiForCurrentVideo() {
+        val next = !geminiEnabledForCurrentVideo
+        if (next) {
+            if (prefs.getGeminiKeys().isEmpty()) {
+                showNotice("আগে Gemini API Key বসান")
+                showGeminiKeysDialog()
+                return
+            }
+            val vid = currentVideoId
+            if (vid.isBlank()) {
+                showNotice("আগে একটি ইউটিউব ভিডিও খুলুন")
+                return
+            }
+            geminiEnabledForCurrentVideo = true
+            if (!prefs.readerEnabled) {
+                prefs.readerEnabled = true
+                syncReaderFlagToJs()
+                coordinator.onReaderToggled(true)
+            }
+            updatePillUi()
+
+            translator.resetKeyCooldowns()
+            val raw = currentRawCues
+            if (raw.isNotEmpty()) {
+                val curSec = coordinator.getLatestVideoTime()
+                val startIdx = raw.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
+                requestOnDemandTranslation(vid, startIdx)
+                showNotice("Gemini (${prefs.geminiModel}) চালু — বর্তমান অংশ অনুবাদ হচ্ছে...")
+            } else {
+                lastLoadedSig = ""
+                webView.evaluateJavascript("window.__btvForceReloadSubs && window.__btvForceReloadSubs();", null)
+                showNotice("Gemini অনুবাদ চালু — সাবটাইটেল খোঁজা হচ্ছে...")
+            }
+        } else {
+            geminiEnabledForCurrentVideo = false
+            translator.pauseTranslation()
+            updatePillUi()
+            showNotice("Gemini অনুবাদ বন্ধ (নতুন API খরচ হবে না)")
+        }
+    }
+
     private fun updatePillUi() {
-        pillToggleText.text = getString(
-            if (prefs.readerEnabled) R.string.pill_reader_on else R.string.pill_reader_off
-        )
+        pillToggleText.text = when {
+            !prefs.readerEnabled -> "বাংলা বন্ধ ▾"
+            geminiEnabledForCurrentVideo -> "বাংলা+AI ▾"
+            else -> "বাংলা চালু ▾"
+        }
         if (!prefs.readerEnabled) {
             setStatusDotColor(Color.parseColor("#9E9E9E"))
         }
@@ -294,9 +535,11 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     private fun injectControllerJs() {
         val bgFlag = if (prefs.backgroundPlayEnabled) "true" else "false"
+        val readerFlag = if (prefs.readerEnabled) "true" else "false"
         val ccSizePx = prefs.ytCcFontSize
         val js = "(function(){\n" +
             "  window.__btvBgPlay = " + bgFlag + ";\n" +
+            "  window.__btvReaderOn = " + readerFlag + ";\n" +
             "  window.__btvCcSize = " + ccSizePx + ";\n" +
             "  if (window.__btvSetCcSize) { window.__btvSetCcSize(" + ccSizePx + "); }\n" +
             "  if (window.__btvInstalled) { return; }\n" +
@@ -494,17 +737,13 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "      .then(function(txt){ acceptCaptured(vid, txt, best.label); })\n" +
             "      .catch(function(){});\n" +
             "  }\n" +
-            "  function scheduleGentleCapture(vid){\n" +
+            "  function scheduleQuietCapture(vid){\n" +
+            "    // বাংলা চালু থাকলেই শুধু ব্যাকগ্রাউন্ডে নীরবে সাবটাইটেল আনবে — অটো CC চাপবে না\n" +
             "    setTimeout(function(){\n" +
-            "      if (getVid() === vid && !isAdPlaying() && window.__btvLoadedVid !== vid) {\n" +
-            "        clickCcOnce(false);\n" +
-            "      }\n" +
-            "    }, 1000);\n" +
-            "    setTimeout(function(){\n" +
-            "      if (getVid() === vid && !isAdPlaying() && window.__btvLoadedVid !== vid) {\n" +
+            "      if (window.__btvReaderOn && getVid() === vid && !isAdPlaying() && window.__btvLoadedVid !== vid) {\n" +
             "        singleFallbackFetch(vid);\n" +
             "      }\n" +
-            "    }, 2800);\n" +
+            "    }, 1800);\n" +
             "  }\n" +
             "  window.__btvForceReloadSubs = function(){\n" +
             "    var vid = getVid();\n" +
@@ -582,10 +821,10 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "      window.__btvDesiredRate = 1.0;\n" +
             "      applyVolNow(1.0);\n" +
             "      AndroidBridge.onVideoChanged(vid, document.title || 'YouTube', location.href);\n" +
-            "      if (vid && !isAd) { scheduleGentleCapture(vid); }\n" +
+            "      if (vid && !isAd) { scheduleQuietCapture(vid); }\n" +
             "    } else if (window.__btvWasAd && !isAd && vid) {\n" +
             "      window.__btvWasAd = false;\n" +
-            "      if (window.__btvLoadedVid !== vid) { scheduleGentleCapture(vid); }\n" +
+            "      if (window.__btvLoadedVid !== vid) { scheduleQuietCapture(vid); }\n" +
             "    } else {\n" +
             "      window.__btvWasAd = isAd;\n" +
             "    }\n" +
@@ -606,54 +845,98 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         webView.evaluateJavascript(js, null)
     }
 
-    private fun startGeminiTranslation(videoId: String, rawCues: List<Cue>, customWords: Map<String, String>) {
-        val pending = rawCues.map { c ->
-            Cue(c.start, c.end, c.displayText, c.spokenText, c.slotEnd, readyToSpeak = false)
-        }
-        coordinator.loadCues(videoId, pending)
+    private fun requestOnDemandTranslation(videoId: String, aroundCueIndex: Int) {
+        if (!geminiEnabledForCurrentVideo || !prefs.readerEnabled) return
+        if (videoId.isBlank() || videoId != currentVideoId) return
+        val raw = currentRawCues
+        if (raw.isEmpty()) return
 
-        val keys = prefs.getGeminiKeys()
-        if (keys.isEmpty()) {
-            runOnUiThread {
-                Toast.makeText(
-                    this,
-                    "সাবটাইটেল পাওয়া গেছে (${pending.size}টি বাক্য) — বাংলা অনুবাদের জন্য ⚙ সেটিংসে Gemini API Key বসান",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-            return
-        }
-
-        val curSec = coordinator.getLatestVideoTime()
-        val startIdx = pending.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
-
-        runOnUiThread {
-            Toast.makeText(
-                this,
-                "Gemini (${prefs.geminiModel}) দিয়ে বাংলা অনুবাদ হচ্ছে...",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        translator.translateVideoCues(
+        translator.requestWindowTranslation(
             videoId = videoId,
-            cues = pending,
-            startCueIndex = startIdx,
-            customWords = customWords,
+            cues = raw,
+            startCueIndex = aroundCueIndex,
+            customWords = prefs.getCustomWords(),
             callback = object : GeminiTranslator.Callback {
                 override fun onBatchTranslated(vid: String, updates: Map<Int, Pair<String, String>>) {
                     if (vid == currentVideoId) {
+                        val snap = currentRawCues
+                        if (snap.isNotEmpty()) {
+                            val copy = snap.toMutableList()
+                            for ((idx, pair) in updates) {
+                                if (idx in copy.indices) {
+                                    val old = copy[idx]
+                                    copy[idx] = Cue(old.start, old.end, old.displayText, pair.second, old.slotEnd, readyToSpeak = true)
+                                }
+                            }
+                            currentRawCues = copy
+                        }
                         coordinator.updateTranslatedBatch(vid, updates)
                     }
                 }
 
                 override fun onStatusNotice(message: String) {
-                    runOnUiThread {
-                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-                    }
+                    showNotice(message)
                 }
             }
         )
+    }
+
+    override fun onNeedTranslation(videoId: String, aroundCueIndex: Int) {
+        requestOnDemandTranslation(videoId, aroundCueIndex)
+    }
+
+    private fun handleNonBanglaCues(videoId: String, rawCues: List<Cue>, customWords: Map<String, String>) {
+        val cachedMap = translator.loadCachedTranslations(videoId)
+        val rawTracker = mutableListOf<Cue>()
+        val coordCues = mutableListOf<Cue>()
+        var cachedHits = 0
+
+        for (c in rawCues) {
+            val savedBn = cachedMap[c.displayText]
+            if (!savedBn.isNullOrBlank()) {
+                cachedHits++
+                val spoken = BanglaNormalizer.normalize(savedBn, customWords).ifBlank { savedBn }
+                rawTracker.add(Cue(c.start, c.end, c.displayText, spoken, c.slotEnd, readyToSpeak = true))
+                coordCues.add(Cue(c.start, c.end, savedBn, spoken, c.slotEnd, readyToSpeak = true))
+            } else {
+                rawTracker.add(Cue(c.start, c.end, c.displayText, c.spokenText, c.slotEnd, readyToSpeak = false))
+                coordCues.add(Cue(c.start, c.end, c.displayText, c.spokenText, c.slotEnd, readyToSpeak = false))
+            }
+        }
+
+        currentRawCues = rawTracker
+        translator.resetForVideo(videoId)
+        coordinator.loadCues(videoId, coordCues)
+
+        if (cachedHits == rawCues.size && rawCues.isNotEmpty()) {
+            geminiEnabledForCurrentVideo = false
+            runOnUiThread { updatePillUi() }
+            if (prefs.readerEnabled) {
+                showNotice("সেভ করা বাংলা অনুবাদ প্রস্তুত (০ API খরচ): ${rawCues.size}টি বাক্য")
+            }
+            return
+        }
+
+        if (!geminiEnabledForCurrentVideo) {
+            if (prefs.readerEnabled) {
+                if (cachedHits > 0) {
+                    showNotice("আগে সেভ করা $cachedHits/${rawCues.size}টি বাক্য চলছে — বাকিটা অনুবাদ করতে Gemini অন করুন")
+                } else {
+                    showNotice("সাবটাইটেল প্রস্তুত (${rawCues.size} বাক্য) — বাংলা অনুবাদ চাইলে বাটন থেকে Gemini অন করুন")
+                }
+            }
+            return
+        }
+
+        if (prefs.getGeminiKeys().isEmpty()) {
+            showNotice("বাংলা অনুবাদের জন্য ⚙ সেটিংসে Gemini API Key বসান")
+            return
+        }
+
+        val curSec = coordinator.getLatestVideoTime()
+        val startIdx = rawTracker.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
+        showNotice("Gemini (${prefs.geminiModel}) দিয়ে বর্তমান অংশ অনুবাদ হচ্ছে...")
+        requestOnDemandTranslation(videoId, startIdx)
     }
 
     inner class YouTubeBridge {
@@ -664,8 +947,11 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             currentPageUrl = url
             manualSrtLoadedForVideo = ""
             lastLoadedSig = ""
-            translator.cancelAll()
+            currentRawCues = emptyList()
+            geminiEnabledForCurrentVideo = false
+            translator.resetForVideo(videoId)
             coordinator.clearForNewVideo(videoId, preserveTime = false)
+            runOnUiThread { updatePillUi() }
         }
 
         @JavascriptInterface
@@ -689,25 +975,20 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             }
 
             if (SubtitleEngine.isMostlyBangla(cues)) {
-                translator.cancelAll()
+                currentRawCues = emptyList()
+                geminiEnabledForCurrentVideo = false
+                translator.resetForVideo(videoId)
                 coordinator.loadCues(videoId, cues)
-                runOnUiThread {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "বাংলা সাবটাইটেল প্রস্তুত ($label): ${cues.size}টি বাক্য",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+                runOnUiThread { updatePillUi() }
+                showNotice("বাংলা সাবটাইটেল প্রস্তুত ($label · ০ API খরচ): ${cues.size}টি বাক্য")
             } else {
-                startGeminiTranslation(videoId, cues, customWords)
+                handleNonBanglaCues(videoId, cues, customWords)
             }
         }
 
         @JavascriptInterface
         fun onReloadNotice(msg: String) {
-            runOnUiThread {
-                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-            }
+            showNotice(msg)
         }
 
         @JavascriptInterface
@@ -729,10 +1010,8 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     }
 
     override fun onTtsStatus(ready: Boolean, message: String) {
-        runOnUiThread {
-            if (!ready) {
-                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            }
+        if (!ready) {
+            showNotice(message)
         }
     }
 
@@ -773,7 +1052,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             try {
                 startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
             } catch (_: Exception) {
-                Toast.makeText(this, "ফোনের Settings > System > Text-to-speech খুলুন", Toast.LENGTH_LONG).show()
+                showNotice("ফোনের Settings > System > Text-to-speech খুলুন")
             }
         }
     }
@@ -795,7 +1074,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         } catch (_: Exception) {
         }
         finishAndRemoveTask()
-        Handler(Looper.getMainLooper()).postDelayed({
+        mainHandler.postDelayed({
             Process.killProcess(Process.myPid())
         }, 150)
     }
@@ -847,7 +1126,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         addDialogBtn("বাতিল (ভিডিও দেখব)", Color.parseColor("#424242")) {
         }
 
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     private fun showGeminiKeysDialog() {
@@ -864,8 +1143,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         var ignoreSpinnerUntilMs = 0L
         var dialogOpen = true
 
+        val (u1, u2, u3) = prefs.getTodayApiUsage()
         box.addView(TextView(this).apply {
-            text = "যেকোনো টেক্সট মডেল সিলেক্ট করলেই অ্যাপ নিজে থেকে চেক করে দেখাবে সেটি চালু আছে কি না। পুরোনো বা বন্ধ মডেল '🗑 মুছুন' চেপে তালিকা থেকে বাদ দিতে পারবেন।"
+            text = "আজকের API খরচ: Key1: $u1 · Key2: $u2 · Key3: $u3\nযেকোনো টেক্সট মডেল সিলেক্ট করলেই অ্যাপ নিজে থেকে চেক করে দেখাবে সেটি চালু আছে কি না।"
             textSize = 12.5f
             setTextColor(Color.parseColor("#BDBDBD"))
             setPadding(0, 0, 0, 10)
@@ -1024,7 +1304,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
         deleteModelBtn.setOnClickListener {
             if (modelList.size <= 1) {
-                Toast.makeText(this, "অন্তত ১টি মডেল তালিকায় থাকতে হবে", Toast.LENGTH_SHORT).show()
+                showNotice("অন্তত ১টি মডেল তালিকায় থাকতে হবে")
                 return@setOnClickListener
             }
             val pos = modelSpinner.selectedItemPosition
@@ -1043,7 +1323,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             etModel.setText(nextModel)
             etModel.setSelection(nextModel.length)
             suppressEditWatcher = false
-            Toast.makeText(this, "তালিকা থেকে মুছে ফেলা হয়েছে: $removed", Toast.LENGTH_SHORT).show()
+            showNotice("তালিকা থেকে মুছে ফেলা হয়েছে: $removed")
             runAutoCheck(nextModel)
         }
 
@@ -1089,7 +1369,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                         etModel.setText(chosen)
                         etModel.setSelection(chosen.length)
                         suppressEditWatcher = false
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        showNotice(msg)
                         runAutoCheck(chosen)
                     } else {
                         liveStatusTv.setTextColor(Color.parseColor("#FF8A65"))
@@ -1105,7 +1385,6 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             .setPositiveButton("সেভ করুন") { _, _ ->
                 persistKeysFromInputs()
                 val chosenModel = etModel.text.toString().trim().ifBlank { prefs.geminiModel }
-                val modelChanged = chosenModel != prefs.geminiModel
                 if (!modelList.contains(chosenModel)) {
                     modelList.add(0, chosenModel)
                 }
@@ -1113,23 +1392,21 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 prefs.geminiModel = chosenModel
                 translator.resetKeyCooldowns()
                 val cnt = prefs.getGeminiKeys().size
-                Toast.makeText(this, "সেভ হয়েছে · মডেল: $chosenModel ($cnt টি Key)", Toast.LENGTH_LONG).show()
-                if (cnt > 0 && currentVideoId.isNotBlank() && (modelChanged || lastLoadedSig.isEmpty())) {
-                    lastLoadedSig = ""
-                    translator.cancelAll()
-                    coordinator.clearForNewVideo(currentVideoId, preserveTime = true)
-                    webView.evaluateJavascript("window.__btvForceReloadSubs && window.__btvForceReloadSubs();", null)
+                showNotice("সেভ হয়েছে · মডেল: $chosenModel ($cnt টি Key)")
+                if (cnt > 0 && geminiEnabledForCurrentVideo && currentVideoId.isNotBlank() && currentRawCues.isNotEmpty()) {
+                    val curSec = coordinator.getLatestVideoTime()
+                    val startIdx = currentRawCues.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
+                    requestOnDemandTranslation(currentVideoId, startIdx)
                 }
             }
             .setNegativeButton("বন্ধ", null)
             .create()
 
-        dialog.setOnDismissListener {
+        showTrackedDialog(dialog) {
             dialogOpen = false
             pendingManualCheck?.let { uiHandler.removeCallbacks(it) }
             translator.cancelChecks()
         }
-        dialog.show()
     }
 
     private fun showControlDialog() {
@@ -1152,11 +1429,15 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         }
 
         val keyCount = prefs.getGeminiKeys().size
+        val (u1, u2, u3) = prefs.getTodayApiUsage()
+        val cachedVideos = translator.getCachedVideoCount()
+        val geminiStateTxt = if (geminiEnabledForCurrentVideo) "চালু" else "বন্ধ"
         val statusTv = TextView(this).apply {
             val prefix = if (coordinator.isTtsReady()) "✅ " else "⚠ "
             text = prefix + coordinator.getTtsStatusSummary() +
-                "\n🤖 মডেল: ${prefs.geminiModel} ($keyCount/৩টি Key)"
-            textSize = 13f
+                "\n🤖 মডেল: ${prefs.geminiModel} ($keyCount/৩টি Key · $geminiStateTxt)" +
+                "\n📊 আজকের API: K1:$u1 · K2:$u2 · K3:$u3"
+            textSize = 12.5f
             setTextColor(if (coordinator.isTtsReady()) Color.parseColor("#81C784") else Color.parseColor("#FF8A65"))
             setPadding(0, 0, 0, 10)
         }
@@ -1206,6 +1487,22 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             })
         }
         box.addView(maxSpdBar)
+
+        var curPitch = prefs.voicePitch
+        val pitchLbl = addLabel(String.format(Locale.US, "কণ্ঠের পিচ (ভারী ↔ মিষ্টি): %.2f×", curPitch))
+        val pitchBar = SeekBar(this).apply {
+            max = 50 // 0.75 to 1.25
+            progress = ((curPitch - 0.75f) * 100).toInt().coerceIn(0, 50)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    curPitch = 0.75f + p / 100f
+                    pitchLbl.text = String.format(Locale.US, "কণ্ঠের পিচ (ভারী ↔ মিষ্টি): %.2f×", curPitch)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        box.addView(pitchBar)
 
         var curDuckVol = prefs.duckVolume
         val duckLbl = addLabel("পড়ার সময় ইউটিউব ভলিউম: ${(curDuckVol * 100).toInt()}%")
@@ -1286,6 +1583,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 prefs.voiceName = newVoice
                 prefs.baseSpeed = curBaseSpd
                 prefs.maxSpeed = curMaxSpd
+                prefs.voicePitch = curPitch
                 prefs.duckVolume = curDuckVol
                 prefs.gapRestoreSec = curGap
                 prefs.ytCcFontSize = curCcSize
@@ -1299,7 +1597,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 webView.evaluateJavascript("window.__btvSetCcSize && window.__btvSetCcSize($curCcSize);", null)
                 if (!prefs.subtitleOverlayEnabled) subtitleOverlay.visibility = View.GONE
                 if (voiceChanged) coordinator.applyVoiceSelection()
-                Toast.makeText(this, "সেটিংস সংরক্ষণ হয়েছে", Toast.LENGTH_SHORT).show()
+                showNotice("সেটিংস সংরক্ষণ হয়েছে")
             }
             .setNegativeButton("বন্ধ", null)
             .create()
@@ -1330,12 +1628,14 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             showGeminiKeysDialog()
         }
         addActionBtn("🔄 সাবটাইটেল আবার খুঁজুন (Reload)", Color.parseColor("#2E7D32")) {
-            manualSrtLoadedForVideo = ""
-            lastLoadedSig = ""
-            translator.cancelAll()
-            coordinator.clearForNewVideo(currentVideoId, preserveTime = true)
-            webView.evaluateJavascript("window.__btvForceReloadSubs && window.__btvForceReloadSubs();", null)
-            Toast.makeText(this, "সাবটাইটেল রিলোড করা হচ্ছে...", Toast.LENGTH_SHORT).show()
+            triggerSubtitleReload()
+        }
+        addActionBtn("🗑 সেভ করা অনুবাদ মুছুন ($cachedVideos/১৫টি ভিডিও)", Color.parseColor("#4E342E")) {
+            val cleared = translator.clearTranslationCache()
+            showNotice(
+                if (cleared > 0) "$cleared টি ভিডিওর সেভ করা অনুবাদ মুছে ফেলা হয়েছে"
+                else "কোনো সেভ করা অনুবাদ ছিল না"
+            )
         }
         addActionBtn("📂 নিজের .srt / .vtt সাবটাইটেল লোড করুন") { openSrtPicker() }
         addActionBtn("⭐ চ্যানেল ও ভিডিও বুকমার্ক") { showBookmarksDialog() }
@@ -1349,7 +1649,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             exitAppCompletely()
         }
 
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     private fun openSrtPicker() {
@@ -1361,7 +1661,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             @Suppress("DEPRECATION")
             startActivityForResult(intent, REQ_PICK_SRT)
         } catch (_: Exception) {
-            Toast.makeText(this, "ফাইল পিকার খোলা যায়নি", Toast.LENGTH_SHORT).show()
+            showNotice("ফাইল পিকার খোলা যায়নি")
         }
     }
 
@@ -1384,20 +1684,23 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 val customWords = prefs.getCustomWords()
                 val cues = SubtitleEngine.parseSrtOrVtt(sb.toString(), customWords)
                 if (cues.isEmpty()) {
-                    Toast.makeText(this, "ফাইলে কোনো বৈধ সাবটাইটেল পাওয়া যায়নি", Toast.LENGTH_LONG).show()
+                    showNotice("ফাইলে কোনো বৈধ সাবটাইটেল পাওয়া যায়নি")
                 } else {
                     manualSrtLoadedForVideo = currentVideoId
                     lastLoadedSig = ""
                     if (SubtitleEngine.isMostlyBangla(cues)) {
-                        translator.cancelAll()
+                        currentRawCues = emptyList()
+                        geminiEnabledForCurrentVideo = false
+                        translator.resetForVideo(currentVideoId)
                         coordinator.loadCues(currentVideoId, cues)
-                        Toast.makeText(this, "নিজস্ব বাংলা সাবটাইটেল লোড হয়েছে: ${cues.size}টি বাক্য", Toast.LENGTH_LONG).show()
+                        updatePillUi()
+                        showNotice("নিজস্ব বাংলা সাবটাইটেল লোড হয়েছে: ${cues.size}টি বাক্য")
                     } else {
-                        startGeminiTranslation(currentVideoId, cues, customWords)
+                        handleNonBanglaCues(currentVideoId, cues, customWords)
                     }
                 }
             } catch (e: Exception) {
-                Toast.makeText(this, "সাবটাইটেল পড়া যায়নি: ${e.message}", Toast.LENGTH_LONG).show()
+                showNotice("সাবটাইটেল পড়া যায়নি: ${e.message}")
             }
         }
     }
@@ -1427,7 +1730,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             val u = webView.url ?: currentPageUrl
             val t = webView.title ?: currentPageTitle
             prefs.addBookmark(t, u)
-            Toast.makeText(this, "বুকমার্কে যোগ হয়েছে", Toast.LENGTH_SHORT).show()
+            showNotice("বুকমার্কে যোগ হয়েছে")
             dialog.dismiss()
             showBookmarksDialog()
         }
@@ -1469,7 +1772,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 box.addView(row)
             }
         }
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     private fun showCustomWordsDialog() {
@@ -1504,7 +1807,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 map[k] = v
                 prefs.saveCustomWords(map)
                 coordinator.reNormalizeCues(map)
-                Toast.makeText(this, "যোগ হয়েছে: $k -> $v", Toast.LENGTH_SHORT).show()
+                showNotice("যোগ হয়েছে: $k -> $v")
                 dialog.dismiss()
                 showCustomWordsDialog()
             }
@@ -1537,16 +1840,18 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             box.addView(row)
         }
 
-        dialog.show()
+        showTrackedDialog(dialog)
     }
 
     override fun onPause() {
         super.onPause()
         if (isExiting) return
-        webView.allowBackgroundPlayback = prefs.backgroundPlayEnabled
-        if (prefs.backgroundPlayEnabled) {
+        val hasActiveVideo = currentVideoId.isNotBlank() && !isHomePageUrl(webView.url ?: currentPageUrl)
+        webView.allowBackgroundPlayback = prefs.backgroundPlayEnabled && hasActiveVideo
+        if (prefs.backgroundPlayEnabled && hasActiveVideo) {
             PlaybackKeepAliveService.start(this)
         } else {
+            PlaybackKeepAliveService.stop(this)
             webView.onPause()
         }
     }
@@ -1560,18 +1865,19 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (customView != null) {
-            webView.webChromeClient?.onHideCustomView()
-            return
-        }
-        if (webView.canGoBack()) {
-            webView.goBack()
-            return
-        }
-        showExitConfirmDialog()
+        handleBackNavigation()
     }
 
     override fun onDestroy() {
+        hideNoticeRunnable?.let { mainHandler.removeCallbacks(it) }
+        secondToastRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (Build.VERSION.SDK_INT >= 33) {
+            val cb = backCallbackObj as? OnBackInvokedCallback
+            if (cb != null) {
+                try { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) } catch (_: Exception) {}
+            }
+            backCallbackObj = null
+        }
         PlaybackKeepAliveService.onExitRequested = null
         PlaybackKeepAliveService.stop(this)
         translator.shutdown()
