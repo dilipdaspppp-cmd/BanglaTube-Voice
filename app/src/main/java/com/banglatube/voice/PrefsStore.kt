@@ -3,11 +3,15 @@ package com.banglatube.voice
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class BookmarkItem(val title: String, val url: String)
 
 class PrefsStore(context: Context) {
     private val sp = context.getSharedPreferences("banglatube_voice_prefs", Context.MODE_PRIVATE)
+    private val usageLock = Any()
 
     companion object {
         const val DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite-preview"
@@ -66,6 +70,43 @@ class PrefsStore(context: Context) {
         return out
     }
 
+    private fun todayDateStr(): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    }
+
+    fun incrementApiUsage(slot: Int) {
+        if (slot !in 1..3) return
+        synchronized(usageLock) {
+            val today = todayDateStr()
+            val savedDate = sp.getString("api_usage_date", "") ?: ""
+            val ed = sp.edit()
+            if (savedDate != today) {
+                ed.putString("api_usage_date", today)
+                ed.putInt("api_usage_1", 0)
+                ed.putInt("api_usage_2", 0)
+                ed.putInt("api_usage_3", 0)
+                ed.putInt("api_usage_$slot", 1)
+            } else {
+                val cur = sp.getInt("api_usage_$slot", 0)
+                ed.putInt("api_usage_$slot", cur + 1)
+            }
+            ed.apply()
+        }
+    }
+
+    fun getTodayApiUsage(): Triple<Int, Int, Int> {
+        synchronized(usageLock) {
+            val today = todayDateStr()
+            val savedDate = sp.getString("api_usage_date", "") ?: ""
+            if (savedDate != today) return Triple(0, 0, 0)
+            return Triple(
+                sp.getInt("api_usage_1", 0),
+                sp.getInt("api_usage_2", 0),
+                sp.getInt("api_usage_3", 0)
+            )
+        }
+    }
+
     fun getCachedModels(): MutableList<String> {
         val raw = sp.getString("gemini_models_json", null)
         val out = mutableListOf<String>()
@@ -108,6 +149,10 @@ class PrefsStore(context: Context) {
     var maxSpeed: Float
         get() = sp.getFloat("max_speed", 1.50f).coerceIn(1.20f, 1.80f)
         set(v) = sp.edit().putFloat("max_speed", v.coerceIn(1.20f, 1.80f)).apply()
+
+    var voicePitch: Float
+        get() = sp.getFloat("voice_pitch", 1.0f).coerceIn(0.75f, 1.25f)
+        set(v) = sp.edit().putFloat("voice_pitch", v.coerceIn(0.75f, 1.25f)).apply()
 
     var duckVolume: Float
         get() = sp.getFloat("duck_volume", 0.0f).coerceIn(0.0f, 0.35f)
