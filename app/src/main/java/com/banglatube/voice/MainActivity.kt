@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -89,6 +91,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     @Volatile private var currentPageUrl: String = HOME_URL
     @Volatile private var lastLoadedSig: String = ""
     @Volatile private var geminiEnabledForCurrentVideo: Boolean = false
+    @Volatile private var colabEnabledForCurrentVideo: Boolean = false
     @Volatile private var currentRawCues: List<Cue> = emptyList()
     private var manualSrtLoadedForVideo: String = ""
     private var isExiting: Boolean = false
@@ -161,7 +164,6 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             hideNoticeRunnable = hideR
             mainHandler.postDelayed(hideR, durationMs)
 
-            // কোনো ডায়ালগ খোলা থাকলে ওপর দিয়েও ৬ সেকেন্ড পর্যন্ত স্পষ্টভাবে দেখানো
             if (openDialogCount > 0) {
                 try { activeToast?.cancel() } catch (_: Exception) {}
                 val t1 = Toast.makeText(this, message, Toast.LENGTH_LONG)
@@ -428,10 +430,22 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         } else {
             "⬜ Gemini অনুবাদ: বন্ধ  (চালু করুন)"
         }
+        val colabLabel = if (colabEnabledForCurrentVideo) {
+            "🚀 Colab অনুবাদ: চালু  (বন্ধ করুন)"
+        } else {
+            "⬜ Colab অনুবাদ: বন্ধ  (চালু করুন)"
+        }
+        val linkLabel = if (prefs.colabGradioUrl.isNotBlank()) {
+            "🔗 Gradio লিংক বদলান (সেভ আছে)"
+        } else {
+            "🔗 Gradio লিংক দিন"
+        }
 
         menu.add(0, 1, 0, readerLabel)
         menu.add(0, 2, 1, geminiLabel)
-        menu.add(0, 3, 2, "🔄 সাবটাইটেল রিলোড করুন")
+        menu.add(0, 3, 2, colabLabel)
+        menu.add(0, 4, 3, linkLabel)
+        menu.add(0, 5, 4, "🔄 সাবটাইটেল রিলোড করুন")
 
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -440,6 +454,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                     prefs.readerEnabled = next
                     if (!next) {
                         geminiEnabledForCurrentVideo = false
+                        colabEnabledForCurrentVideo = false
                         translator.pauseTranslation()
                     }
                     syncReaderFlagToJs()
@@ -455,6 +470,14 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                     true
                 }
                 3 -> {
+                    toggleColabForCurrentVideo()
+                    true
+                }
+                4 -> {
+                    showColabLinkDialog(autoEnableAfterSave = false)
+                    true
+                }
+                5 -> {
                     triggerSubtitleReload()
                     true
                 }
@@ -482,6 +505,8 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                 showNotice("আগে একটি ইউটিউব ভিডিও খুলুন")
                 return
             }
+            translator.pauseTranslation()
+            colabEnabledForCurrentVideo = false
             geminiEnabledForCurrentVideo = true
             if (!prefs.readerEnabled) {
                 prefs.readerEnabled = true
@@ -510,9 +535,212 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         }
     }
 
+    private fun enableColabNow() {
+        val vid = currentVideoId
+        if (vid.isBlank()) {
+            showNotice("লিংক সেভ হয়েছে — এবার যেকোনো ভিডিও খুলে ড্রপডাউন থেকে Colab চালু করুন")
+            return
+        }
+        translator.pauseTranslation()
+        geminiEnabledForCurrentVideo = false
+        colabEnabledForCurrentVideo = true
+        if (!prefs.readerEnabled) {
+            prefs.readerEnabled = true
+            syncReaderFlagToJs()
+            coordinator.onReaderToggled(true)
+        }
+        updatePillUi()
+
+        translator.resetKeyCooldowns()
+        val raw = currentRawCues
+        if (raw.isNotEmpty()) {
+            val curSec = coordinator.getLatestVideoTime()
+            val startIdx = raw.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
+            requestOnDemandTranslation(vid, startIdx)
+            showNotice("Colab (Gradio) চালু — বর্তমান অংশ অনুবাদ হচ্ছে...")
+        } else {
+            lastLoadedSig = ""
+            webView.evaluateJavascript("window.__btvForceReloadSubs && window.__btvForceReloadSubs();", null)
+            showNotice("Colab অনুবাদ চালু — সাবটাইটেল খোঁজা হচ্ছে...")
+        }
+    }
+
+    private fun toggleColabForCurrentVideo() {
+        val next = !colabEnabledForCurrentVideo
+        if (next) {
+            if (prefs.colabGradioUrl.isBlank()) {
+                showColabLinkDialog(autoEnableAfterSave = true)
+                return
+            }
+            enableColabNow()
+        } else {
+            colabEnabledForCurrentVideo = false
+            translator.pauseTranslation()
+            updatePillUi()
+            showNotice("Colab অনুবাদ বন্ধ করা হয়েছে")
+        }
+    }
+
+    private fun showColabLinkDialog(autoEnableAfterSave: Boolean) {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 20, 36, 20)
+        }
+        scroll.addView(box)
+
+        var dialogOpen = true
+
+        box.addView(TextView(this).apply {
+            text = "Google Colab থেকে পাওয়া Gradio লিংকটি এখানে পেস্ট করুন (যেমন: https://xxxx.gradio.live)। লিংকটি সেভ হয়ে থাকবে — Colab বন্ধ থাকলে ড্রপডাউন থেকেই আবার Gemini চালু করতে পারবেন।"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#BDBDBD"))
+            setPadding(0, 0, 0, 12)
+        })
+
+        val etUrl = EditText(this).apply {
+            hint = "https://xxxx.gradio.live"
+            setText(prefs.colabGradioUrl)
+            setSingleLine(true)
+        }
+        box.addView(etUrl)
+
+        val statusTv = TextView(this).apply {
+            text = if (prefs.colabGradioUrl.isNotBlank()) {
+                "বর্তমান সেভ করা লিংক: ${prefs.colabGradioUrl}"
+            } else {
+                "কোনো Gradio লিংক সেভ করা নেই।"
+            }
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FFD54F"))
+            setPadding(12, 12, 12, 12)
+            setBackgroundColor(Color.parseColor("#262626"))
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 12, 0, 0)
+        }
+
+        val pasteBtn = Button(this).apply {
+            text = "📋 পেস্ট করুন"
+            isAllCaps = false
+            setBackgroundColor(Color.parseColor("#37474F"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = 6
+            }
+            setOnClickListener {
+                try {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clipData = cm?.primaryClip
+                    val clip = if (clipData != null && clipData.itemCount > 0) {
+                        clipData.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim() ?: ""
+                    } else {
+                        ""
+                    }
+                    if (clip.isNotBlank()) {
+                        val foundUrl = urlExtractRe.find(clip)?.value ?: clip
+                        etUrl.setText(foundUrl)
+                        etUrl.setSelection(foundUrl.length)
+                        statusTv.setTextColor(Color.parseColor("#81C784"))
+                        statusTv.text = "পেস্ট করা হয়েছে — এখন '🧪 চেক করুন' বা 'সেভ ও চালু করুন' চাপুন।"
+                    } else {
+                        showNotice("ক্লিপবোর্ডে কোনো লিংক কপি করা নেই")
+                    }
+                } catch (_: Exception) {
+                    showNotice("পেস্ট করা যায়নি — বক্সে চেপে ধরে পেস্ট করুন")
+                }
+            }
+        }
+
+        val testBtn = Button(this).apply {
+            text = "🧪 চেক করুন"
+            isAllCaps = false
+            setBackgroundColor(Color.parseColor("#1565C0"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = 6
+            }
+            setOnClickListener {
+                val raw = etUrl.text.toString().trim()
+                val norm = translator.normalizeColabUrl(raw)
+                if (norm.isEmpty()) {
+                    statusTv.setTextColor(Color.parseColor("#FF8A65"))
+                    statusTv.text = "⚠ আগে Gradio লিংক পেস্ট করুন"
+                    return@setOnClickListener
+                }
+                etUrl.setText(norm)
+                statusTv.setTextColor(Color.parseColor("#FFD54F"))
+                statusTv.text = "⏳ Colab মডেলের সাথে কানেক্ট ও টেস্ট করা হচ্ছে..."
+                translator.testColabGradioUrl(norm) { ok, report ->
+                    mainHandler.post {
+                        if (!dialogOpen) return@post
+                        statusTv.setTextColor(
+                            if (ok) Color.parseColor("#81C784") else Color.parseColor("#FF8A65")
+                        )
+                        statusTv.text = report
+                    }
+                }
+            }
+        }
+
+        btnRow.addView(pasteBtn)
+        btnRow.addView(testBtn)
+        box.addView(btnRow)
+
+        val stLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = 12 }
+        box.addView(statusTv, stLp)
+
+        val saveBtnLabel = if (autoEnableAfterSave || currentVideoId.isNotBlank()) {
+            "সেভ ও চালু করুন"
+        } else {
+            "সেভ করুন"
+        }
+
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("🔗 Colab Gradio লিংক")
+            .setView(scroll)
+            .setPositiveButton(saveBtnLabel) { _, _ ->
+                val norm = translator.normalizeColabUrl(etUrl.text.toString())
+                if (norm.isEmpty()) {
+                    showNotice("কোনো বৈধ লিংক দেওয়া হয়নি")
+                    return@setPositiveButton
+                }
+                prefs.colabGradioUrl = norm
+                translator.clearGradioEndpointCache()
+                if (currentVideoId.isNotBlank() || autoEnableAfterSave) {
+                    enableColabNow()
+                } else {
+                    showNotice("Gradio লিংক সেভ হয়েছে — ভিডিও খুলে ড্রপডাউন থেকে Colab চালু করুন")
+                }
+            }
+            .setNeutralButton("লিংক মুছুন") { _, _ ->
+                prefs.colabGradioUrl = ""
+                translator.clearGradioEndpointCache()
+                if (colabEnabledForCurrentVideo) {
+                    colabEnabledForCurrentVideo = false
+                    translator.pauseTranslation()
+                    updatePillUi()
+                }
+                showNotice("সেভ করা Gradio লিংক মুছে ফেলা হয়েছে")
+            }
+            .setNegativeButton("বন্ধ", null)
+            .create()
+
+        showTrackedDialog(dialog) {
+            dialogOpen = false
+            translator.cancelChecks()
+        }
+    }
+
     private fun updatePillUi() {
         pillToggleText.text = when {
             !prefs.readerEnabled -> "বাংলা বন্ধ ▾"
+            colabEnabledForCurrentVideo -> "বাংলা+Colab ▾"
             geminiEnabledForCurrentVideo -> "বাংলা+AI ▾"
             else -> "বাংলা চালু ▾"
         }
@@ -738,7 +966,6 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "      .catch(function(){});\n" +
             "  }\n" +
             "  function scheduleQuietCapture(vid){\n" +
-            "    // বাংলা চালু থাকলেই শুধু ব্যাকগ্রাউন্ডে নীরবে সাবটাইটেল আনবে — অটো CC চাপবে না\n" +
             "    setTimeout(function(){\n" +
             "      if (window.__btvReaderOn && getVid() === vid && !isAdPlaying() && window.__btvLoadedVid !== vid) {\n" +
             "        singleFallbackFetch(vid);\n" +
@@ -846,7 +1073,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
     }
 
     private fun requestOnDemandTranslation(videoId: String, aroundCueIndex: Int) {
-        if (!geminiEnabledForCurrentVideo || !prefs.readerEnabled) return
+        val useColab = colabEnabledForCurrentVideo
+        val useGemini = geminiEnabledForCurrentVideo
+        if ((!useColab && !useGemini) || !prefs.readerEnabled) return
         if (videoId.isBlank() || videoId != currentVideoId) return
         val raw = currentRawCues
         if (raw.isEmpty()) return
@@ -856,6 +1085,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             cues = raw,
             startCueIndex = aroundCueIndex,
             customWords = prefs.getCustomWords(),
+            useColab = useColab,
             callback = object : GeminiTranslator.Callback {
                 override fun onBatchTranslated(vid: String, updates: Map<Int, Pair<String, String>>) {
                     if (vid == currentVideoId) {
@@ -910,6 +1140,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
 
         if (cachedHits == rawCues.size && rawCues.isNotEmpty()) {
             geminiEnabledForCurrentVideo = false
+            colabEnabledForCurrentVideo = false
             runOnUiThread { updatePillUi() }
             if (prefs.readerEnabled) {
                 showNotice("সেভ করা বাংলা অনুবাদ প্রস্তুত (০ API খরচ): ${rawCues.size}টি বাক্য")
@@ -917,14 +1148,26 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             return
         }
 
-        if (!geminiEnabledForCurrentVideo) {
+        if (!geminiEnabledForCurrentVideo && !colabEnabledForCurrentVideo) {
             if (prefs.readerEnabled) {
                 if (cachedHits > 0) {
-                    showNotice("আগে সেভ করা $cachedHits/${rawCues.size}টি বাক্য চলছে — বাকিটা অনুবাদ করতে Gemini অন করুন")
+                    showNotice("আগে সেভ করা $cachedHits/${rawCues.size}টি বাক্য চলছে — বাকিটা অনুবাদ করতে Gemini বা Colab অন করুন")
                 } else {
-                    showNotice("সাবটাইটেল প্রস্তুত (${rawCues.size} বাক্য) — বাংলা অনুবাদ চাইলে বাটন থেকে Gemini অন করুন")
+                    showNotice("সাবটাইটেল প্রস্তুত (${rawCues.size} বাক্য) — বাংলা অনুবাদ চাইলে বাটন থেকে Gemini বা Colab অন করুন")
                 }
             }
+            return
+        }
+
+        if (colabEnabledForCurrentVideo) {
+            if (prefs.colabGradioUrl.isBlank()) {
+                showNotice("ড্রপডাউন থেকে আগে Colab Gradio লিংক দিন")
+                return
+            }
+            val curSec = coordinator.getLatestVideoTime()
+            val startIdx = rawTracker.indexOfFirst { it.slotEnd > curSec }.let { if (it < 0) 0 else it }
+            showNotice("Colab (Gradio) দিয়ে বর্তমান অংশ অনুবাদ হচ্ছে...")
+            requestOnDemandTranslation(videoId, startIdx)
             return
         }
 
@@ -949,6 +1192,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             lastLoadedSig = ""
             currentRawCues = emptyList()
             geminiEnabledForCurrentVideo = false
+            colabEnabledForCurrentVideo = false
             translator.resetForVideo(videoId)
             coordinator.clearForNewVideo(videoId, preserveTime = false)
             runOnUiThread { updatePillUi() }
@@ -977,6 +1221,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             if (SubtitleEngine.isMostlyBangla(cues)) {
                 currentRawCues = emptyList()
                 geminiEnabledForCurrentVideo = false
+                colabEnabledForCurrentVideo = false
                 translator.resetForVideo(videoId)
                 coordinator.loadCues(videoId, cues)
                 runOnUiThread { updatePillUi() }
@@ -1431,12 +1676,17 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         val keyCount = prefs.getGeminiKeys().size
         val (u1, u2, u3) = prefs.getTodayApiUsage()
         val cachedVideos = translator.getCachedVideoCount()
-        val geminiStateTxt = if (geminiEnabledForCurrentVideo) "চালু" else "বন্ধ"
+        val transStateTxt = when {
+            colabEnabledForCurrentVideo -> "Colab চালু"
+            geminiEnabledForCurrentVideo -> "Gemini চালু"
+            else -> "বন্ধ"
+        }
+        val colabSavedTxt = if (prefs.colabGradioUrl.isNotBlank()) "সেভ আছে" else "নেই"
         val statusTv = TextView(this).apply {
             val prefix = if (coordinator.isTtsReady()) "✅ " else "⚠ "
             text = prefix + coordinator.getTtsStatusSummary() +
-                "\n🤖 মডেল: ${prefs.geminiModel} ($keyCount/৩টি Key · $geminiStateTxt)" +
-                "\n📊 আজকের API: K1:$u1 · K2:$u2 · K3:$u3"
+                "\n🤖 অনুবাদ: $transStateTxt · মডেল: ${prefs.geminiModel} ($keyCount/৩ Key)" +
+                "\n🔗 Colab লিংক: $colabSavedTxt · 📊 আজকের API: K1:$u1 · K2:$u2 · K3:$u3"
             textSize = 12.5f
             setTextColor(if (coordinator.isTtsReady()) Color.parseColor("#81C784") else Color.parseColor("#FF8A65"))
             setPadding(0, 0, 0, 10)
@@ -1491,7 +1741,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
         var curPitch = prefs.voicePitch
         val pitchLbl = addLabel(String.format(Locale.US, "কণ্ঠের পিচ (ভারী ↔ মিষ্টি): %.2f×", curPitch))
         val pitchBar = SeekBar(this).apply {
-            max = 50 // 0.75 to 1.25
+            max = 50
             progress = ((curPitch - 0.75f) * 100).toInt().coerceIn(0, 50)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -1624,6 +1874,9 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             box.addView(b, lp)
         }
 
+        addActionBtn("🔗 Colab Gradio লিংক ($colabSavedTxt)", Color.parseColor("#00695C")) {
+            showColabLinkDialog(autoEnableAfterSave = false)
+        }
         addActionBtn("🔑 Gemini মডেল ও API Key ($keyCount/৩টি)", Color.parseColor("#6A1B9A")) {
             showGeminiKeysDialog()
         }
@@ -1691,6 +1944,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
                     if (SubtitleEngine.isMostlyBangla(cues)) {
                         currentRawCues = emptyList()
                         geminiEnabledForCurrentVideo = false
+                        colabEnabledForCurrentVideo = false
                         translator.resetForVideo(currentVideoId)
                         coordinator.loadCues(currentVideoId, cues)
                         updatePillUi()
