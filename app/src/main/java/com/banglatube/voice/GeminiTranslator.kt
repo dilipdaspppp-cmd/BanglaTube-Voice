@@ -31,12 +31,41 @@ class GeminiTranslator(
             "Keep the exact [number] prefix for every line. " +
             "Do not merge, split, skip, or add lines. Output ONLY the translated numbered lines."
 
+        private const val COLAB_PROMPT_PREFIX =
+            "Translate each numbered subtitle line below into natural spoken Bengali (Bangla) for voice narration. " +
+            "Keep the exact [number] prefix on every line. Output ONLY the translated numbered lines with no explanation:\n\n"
+
         private val EXCLUDED_MODEL_TAGS = listOf(
             "image", "imagen", "veo", "embedding", "aqa", "tts", "audio",
             "live", "lyria", "robotics", "computer-use", "deep-research",
             "vision", "dialog", "learnlm"
         )
+
+        private val SKIP_GRADIO_ENDPOINTS = listOf(
+            "clear", "reset", "delete", "retry", "undo", "like", "vote",
+            "flag", "stop", "cancel", "load", "example", "new_chat", "newchat"
+        )
     }
+
+    private data class GradioParamSpec(
+        val name: String,
+        val label: String,
+        val component: String,
+        val type: String,
+        val hasDefault: Boolean,
+        val defaultVal: Any?
+    )
+
+    private data class GradioEndpointSpec(
+        val baseUrl: String,
+        val apiPrefix: String,
+        val endpointName: String,
+        val isUnnamed: Boolean,
+        val fnIndex: Int,
+        val promptParamIdx: Int,
+        val promptIsMultimodal: Boolean,
+        val params: List<GradioParamSpec>
+    )
 
     private val transCacheDir = File(context.applicationContext.filesDir, "btv_trans_cache").apply { mkdirs() }
     private val cacheFileLock = Any()
@@ -47,6 +76,9 @@ class GeminiTranslator(
     private val checkGen = AtomicInteger(0)
     private val keyCooldownUntil = LongArray(4) // 1..3
     private val lineRe = Regex("^\\s*\\[(\\d+)\\]\\s*(.+)$")
+    private val altLineRe = Regex("^\\s*(?:\\[)?(\\d+)(?:\\]|[.:)])\\s*(.+)$")
+    private val thinkTagRe = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
+    private val unclosedThinkRe = Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE)
     private val safeFileRe = Regex("[^A-Za-z0-9_-]")
     private val stateLock = Any()
 
@@ -54,6 +86,7 @@ class GeminiTranslator(
     private var activeCues: List<Cue> = emptyList()
     private var activeCustomWords: Map<String, String> = emptyMap()
     private var activeCallback: Callback? = null
+    private var activeUseColab: Boolean = false
     private val translatedIndices = mutableSetOf<Int>()
     private val attemptedIndices = mutableSetOf<Int>()
     private var workerRunning = false
@@ -62,8 +95,23 @@ class GeminiTranslator(
     private var consecutiveFail = 0
     private var cooldownUntilMs = 0L
 
+    @Volatile private var cachedGradioSpec: GradioEndpointSpec? = null
     @Volatile private var currentKeySlot = 1
     @Volatile private var shutdownFlag = false
+
+    fun normalizeColabUrl(raw: String): String {
+        val trimmed = raw.trim().substringBefore("?").substringBefore("#").trimEnd('/')
+        if (trimmed.isEmpty()) return ""
+        return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            trimmed
+        } else {
+            "https://$trimmed"
+        }
+    }
+
+    fun clearGradioEndpointCache() {
+        cachedGradioSpec = null
+    }
 
     private fun cacheFileFor(videoId: String): File {
         val safe = safeFileRe.replace(videoId, "_").take(64).ifBlank { "vid" }
@@ -191,16 +239,29 @@ class GeminiTranslator(
         cues: List<Cue>,
         startCueIndex: Int,
         customWords: Map<String, String>,
+        useColab: Boolean = false,
         callback: Callback
     ) {
         if (shutdownFlag || videoId.isBlank() || cues.isEmpty()) return
-        if (prefs.getGeminiKeys().isEmpty()) return
+        if (useColab) {
+            if (normalizeColabUrl(prefs.colabGradioUrl).isEmpty()) return
+        } else {
+            if (prefs.getGeminiKeys().isEmpty()) return
+        }
 
         val now = System.currentTimeMillis()
         var shouldLaunch = false
         var myGen = 0
 
         synchronized(stateLock) {
+            if (activeUseColab != useColab) {
+                generation.incrementAndGet()
+                workerRunning = false
+                consecutiveFail = 0
+                cooldownUntilMs = 0L
+                attemptedIndices.clear()
+                activeUseColab = useColab
+            }
             if (now < cooldownUntilMs) return
             if (activeVideoId != videoId) {
                 activeVideoId = videoId
@@ -236,12 +297,12 @@ class GeminiTranslator(
 
         if (shouldLaunch) {
             translationExecutor.execute {
-                runWindowLoop(videoId, myGen)
+                runWindowLoop(videoId, myGen, useColab)
             }
         }
     }
 
-    private fun runWindowLoop(videoId: String, myGen: Int) {
+    private fun runWindowLoop(videoId: String, myGen: Int, useColab: Boolean) {
         try {
             while (true) {
                 var cuesSnap: List<Cue> = emptyList()
@@ -284,7 +345,11 @@ class GeminiTranslator(
                         return
                     }
 
-                    val batchSize = if (translatedIndices.isEmpty()) 10 else 16
+                    val batchSize = if (useColab) {
+                        if (translatedIndices.isEmpty()) 8 else 12
+                    } else {
+                        if (translatedIndices.isEmpty()) 10 else 16
+                    }
                     val picked = mutableListOf<Pair<Int, String>>()
                     var idx = firstMissing
                     while (idx < total && picked.size < batchSize) {
@@ -298,7 +363,11 @@ class GeminiTranslator(
 
                 if (linesToSend.isEmpty() || cbSnap == null) continue
 
-                val batchRes = translateBatchWithRotation(linesToSend, cbSnap!!)
+                val batchRes = if (useColab) {
+                    translateBatchWithColab(linesToSend)
+                } else {
+                    translateBatchWithRotation(linesToSend, cbSnap!!)
+                }
                 if (shutdownFlag || myGen != generation.get()) return
 
                 if (batchRes.modelBroken) {
@@ -329,7 +398,6 @@ class GeminiTranslator(
                     synchronized(stateLock) {
                         consecutiveFail = 0
                         if (activeVideoId == videoId) {
-                            // কোনো লাইন মডেল স্কিপ করলেও যেন বারবার রিকোয়েস্ট না যায়
                             for ((sentIdx, _) in linesToSend) {
                                 attemptedIndices.add(sentIdx)
                             }
@@ -347,13 +415,18 @@ class GeminiTranslator(
                     synchronized(stateLock) {
                         consecutiveFail++
                         if (consecutiveFail >= 2) {
-                            cooldownUntilMs = System.currentTimeMillis() + 30_000L
+                            cooldownUntilMs = System.currentTimeMillis() + (if (useColab) 20_000L else 30_000L)
                             pendingStartIdx = -1
                             hitLimit = true
                         }
                     }
                     if (hitLimit) {
-                        cbSnap!!.onStatusNotice("সব Gemini API Key-এর লিমিট শেষ বা নেটওয়ার্ক সমস্যা — কিছুক্ষণ পর আবার চেষ্টা করুন")
+                        val msg = if (useColab) {
+                            "Colab Gradio লিংক সাড়া দিচ্ছে না — Colab চালু আছে কি না দেখুন বা ড্রপডাউন থেকে Gemini চালু করুন"
+                        } else {
+                            "সব Gemini API Key-এর লিমিট শেষ বা নেটওয়ার্ক সমস্যা — কিছুক্ষণ পর আবার চেষ্টা করুন"
+                        }
+                        cbSnap!!.onStatusNotice(msg)
                     }
                 }
             }
@@ -366,6 +439,574 @@ class GeminiTranslator(
         }
     }
 
+    //==========================================
+    // Colab Gradio অটো-ডিটেক্ট ও অনুবাদ ইঞ্জিন
+    //==========================================
+    fun testColabGradioUrl(rawUrl: String, onDone: (Boolean, String) -> Unit) {
+        val baseUrl = normalizeColabUrl(rawUrl)
+        if (baseUrl.isEmpty()) {
+            onDone(false, "⚠ আগে একটি Gradio লিংক পেস্ট করুন")
+            return
+        }
+        val myCheck = checkGen.incrementAndGet()
+        checkExecutor.execute {
+            if (shutdownFlag || myCheck != checkGen.get()) return@execute
+            cachedGradioSpec = null
+            val t0 = System.currentTimeMillis()
+            val testPrompt = COLAB_PROMPT_PREFIX + "[0] Hello, how are you?"
+            val res = executeColabRequest(baseUrl, testPrompt)
+            val ms = System.currentTimeMillis() - t0
+            if (shutdownFlag || myCheck != checkGen.get()) return@execute
+
+            if (res.ok) {
+                val cleaned = cleanModelReply(res.text)
+                val parsed = parseNumberedOutput(cleaned, listOf(0 to "Hello, how are you?"))
+                val sample = (parsed[0] ?: cleaned).replace("\n", " ").take(45)
+                val secStr = String.format(Locale.US, "%.1f", ms / 1000.0)
+                onDone(true, "✅ Colab যুক্ত হয়েছে (${secStr}s) · নমুনা: $sample")
+            } else {
+                val errShort = res.error.replace("\n", " ").take(70)
+                val codeTxt = if (res.code > 0) " (${res.code})" else ""
+                onDone(false, "❌ Colab কানেক্ট হয়নি$codeTxt — লিংক মেয়াদ শেষ বা Colab বন্ধ থাকতে পারে ($errShort)")
+            }
+        }
+    }
+
+    private fun translateBatchWithColab(items: List<Pair<Int, String>>): BatchOutcome {
+        val baseUrl = normalizeColabUrl(prefs.colabGradioUrl)
+        if (baseUrl.isEmpty()) return BatchOutcome(null)
+
+        val prompt = buildString {
+            append(COLAB_PROMPT_PREFIX)
+            for ((idx, txt) in items) {
+                append('[').append(idx).append("] ").append(txt.replace('\n', ' ')).append('\n')
+            }
+        }.trim()
+
+        var res = executeColabRequest(baseUrl, prompt)
+        if (!res.ok && (res.code == 404 || res.code == 422 || res.code == 500 || res.code == -1)) {
+            cachedGradioSpec = null
+            res = executeColabRequest(baseUrl, prompt)
+        }
+        if (res.ok) {
+            val cleaned = cleanModelReply(res.text)
+            val parsed = parseNumberedOutput(cleaned, items)
+            if (parsed.isNotEmpty()) return BatchOutcome(parsed)
+        }
+        return BatchOutcome(null)
+    }
+
+    private fun executeColabRequest(baseUrl: String, prompt: String): ApiResult {
+        val low = baseUrl.lowercase(Locale.ROOT)
+        if (low.endsWith("/v1/chat/completions") || low.endsWith("/v1")) {
+            val endpoint = if (low.endsWith("/v1")) "$baseUrl/chat/completions" else baseUrl
+            return executeOpenAiCompatRequest(endpoint, prompt)
+        }
+
+        val spec = discoverGradioEndpoint(baseUrl)
+        if (spec != null) {
+            val res = callGradioSpec(spec, prompt)
+            if (res.ok) return res
+            if (spec.isUnnamed) return res
+        }
+
+        val fallbacks = listOf(
+            Pair("/gradio_api", "chat"),
+            Pair("/gradio_api", "predict"),
+            Pair("", "chat"),
+            Pair("", "predict")
+        )
+        var lastRes = ApiResult(false, -1, "", "Gradio endpoint পাওয়া যায়নি")
+        for ((prefix, ep) in fallbacks) {
+            if (shutdownFlag) return lastRes
+            val fbSpec = GradioEndpointSpec(
+                baseUrl = baseUrl,
+                apiPrefix = prefix,
+                endpointName = ep,
+                isUnnamed = false,
+                fnIndex = 0,
+                promptParamIdx = 0,
+                promptIsMultimodal = false,
+                params = listOf(GradioParamSpec("message", "", "Textbox", "string", false, null))
+            )
+            val r = callGradioSpec(fbSpec, prompt)
+            if (r.ok) {
+                cachedGradioSpec = fbSpec
+                return r
+            }
+            lastRes = r
+        }
+        return lastRes
+    }
+
+    private fun executeOpenAiCompatRequest(endpoint: String, prompt: String): ApiResult {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 90000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val body = JSONObject().apply {
+                put("model", "default")
+                put("temperature", 0.2)
+                put("messages", JSONArray().put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", prompt)
+                }))
+            }
+            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { w ->
+                w.write(body.toString())
+                w.flush()
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = if (stream != null) BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() } else ""
+            if (code in 200..299) {
+                val root = JSONObject(text)
+                val msg = root.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("message")?.optString("content", "")?.trim() ?: ""
+                if (msg.isNotBlank()) ApiResult(true, code, msg, "")
+                else ApiResult(false, code, "", "Empty response")
+            } else {
+                ApiResult(false, code, "", text)
+            }
+        } catch (e: Exception) {
+            ApiResult(false, -1, "", e.message ?: "Network error")
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun discoverGradioEndpoint(baseUrl: String): GradioEndpointSpec? {
+        val cached = cachedGradioSpec
+        if (cached != null && cached.baseUrl == baseUrl) return cached
+
+        val prefixes = listOf("/gradio_api", "")
+        for (prefix in prefixes) {
+            if (shutdownFlag) return null
+            val infoText = fetchHttpGet("$baseUrl$prefix/info") ?: continue
+            val parsed = parseGradioInfo(baseUrl, prefix, infoText)
+            if (parsed != null) {
+                cachedGradioSpec = parsed
+                return parsed
+            }
+        }
+        return null
+    }
+
+    private fun fetchHttpGet(url: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 15000
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode in 200..299) {
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseGradioInfo(baseUrl: String, apiPrefix: String, infoJson: String): GradioEndpointSpec? {
+        return try {
+            val root = JSONObject(infoJson)
+            val candidates = mutableListOf<Pair<Int, GradioEndpointSpec>>()
+
+            val named = root.optJSONObject("named_endpoints")
+            if (named != null) {
+                val keys = named.keys()
+                while (keys.hasNext()) {
+                    val rawName = keys.next()
+                    val epObj = named.optJSONObject(rawName) ?: continue
+                    val spec = buildEndpointSpec(baseUrl, apiPrefix, rawName, false, 0, epObj) ?: continue
+                    val lowName = rawName.lowercase(Locale.ROOT)
+                    if (SKIP_GRADIO_ENDPOINTS.any { lowName.contains(it) }) continue
+                    val score = when {
+                        lowName.contains("translate") -> 0
+                        lowName == "/chat" || lowName.contains("chat") -> 1
+                        lowName == "/respond" || lowName.contains("respond") -> 2
+                        lowName == "/predict" || lowName.contains("predict") -> 3
+                        lowName.contains("generate") || lowName.contains("submit") -> 4
+                        else -> 10
+                    }
+                    candidates.add(score to spec)
+                }
+            }
+
+            if (candidates.isNotEmpty()) {
+                return candidates.minByOrNull { it.first }?.second
+            }
+
+            val unnamed = root.optJSONObject("unnamed_endpoints")
+            if (unnamed != null) {
+                val keys = unnamed.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val fnIdx = key.toIntOrNull() ?: continue
+                    val epObj = unnamed.optJSONObject(key) ?: continue
+                    val spec = buildEndpointSpec(baseUrl, apiPrefix, key, true, fnIdx, epObj) ?: continue
+                    candidates.add(fnIdx to spec)
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun buildEndpointSpec(
+        baseUrl: String,
+        apiPrefix: String,
+        rawName: String,
+        isUnnamed: Boolean,
+        fnIndex: Int,
+        epObj: JSONObject
+    ): GradioEndpointSpec? {
+        val paramsArr = epObj.optJSONArray("parameters") ?: return null
+        val params = mutableListOf<GradioParamSpec>()
+        var promptIdx = -1
+        var bestParamScore = 999
+        var promptIsMultimodal = false
+
+        for (i in 0 until paramsArr.length()) {
+            val pObj = paramsArr.optJSONObject(i) ?: continue
+            val pName = pObj.optString("parameter_name", "").trim()
+            val label = pObj.optString("label", "").trim()
+            val comp = pObj.optString("component", "").trim()
+            val pyType = pObj.optJSONObject("python_type")?.optString("type", "") ?: ""
+            val rawType = pObj.optJSONObject("type")?.optString("type", "") ?: ""
+            val effType = if (rawType.isNotBlank()) rawType else pyType
+            val hasDef = pObj.optBoolean("parameter_has_default", false)
+            val defVal: Any? = if (hasDef && pObj.has("parameter_default") && !pObj.isNull("parameter_default")) {
+                pObj.get("parameter_default")
+            } else {
+                null
+            }
+            params.add(GradioParamSpec(pName, label, comp, effType, hasDef, defVal))
+
+            val compLow = comp.lowercase(Locale.ROOT)
+            val nameLow = (pName + " " + label).lowercase(Locale.ROOT)
+            val isTextLike = compLow.contains("textbox") ||
+                compLow.contains("multimodal") ||
+                effType.equals("string", ignoreCase = true) ||
+                effType.equals("str", ignoreCase = true)
+
+            if (isTextLike && !nameLow.contains("system") && !nameLow.contains("api_key")) {
+                val pScore = when {
+                    nameLow.contains("message") || nameLow.contains("msg") -> 0
+                    nameLow.contains("prompt") || nameLow.contains("text") || nameLow.contains("input") -> 1
+                    compLow.contains("multimodal") -> 2
+                    compLow.contains("textbox") -> 3
+                    else -> 5 + i
+                }
+                if (pScore < bestParamScore) {
+                    bestParamScore = pScore
+                    promptIdx = i
+                    promptIsMultimodal = compLow.contains("multimodal")
+                }
+            }
+        }
+
+        if (promptIdx < 0) return null
+        return GradioEndpointSpec(
+            baseUrl = baseUrl,
+            apiPrefix = apiPrefix,
+            endpointName = rawName.trimStart('/'),
+            isUnnamed = isUnnamed,
+            fnIndex = fnIndex,
+            promptParamIdx = promptIdx,
+            promptIsMultimodal = promptIsMultimodal,
+            params = params
+        )
+    }
+
+    private fun buildGradioDataArray(spec: GradioEndpointSpec, prompt: String): JSONArray {
+        val arr = JSONArray()
+        for (i in spec.params.indices) {
+            val p = spec.params[i]
+            if (i == spec.promptParamIdx) {
+                if (spec.promptIsMultimodal) {
+                    arr.put(JSONObject().apply {
+                        put("text", prompt)
+                        put("files", JSONArray())
+                    })
+                } else {
+                    arr.put(prompt)
+                }
+                continue
+            }
+
+            val compLow = p.component.lowercase(Locale.ROOT)
+            val typeLow = p.type.lowercase(Locale.ROOT)
+            val nameLow = (p.name + " " + p.label).lowercase(Locale.ROOT)
+
+            if (compLow.contains("chatbot") || typeLow.contains("list") || typeLow == "array") {
+                arr.put(JSONArray())
+            } else if (typeLow.contains("bool") || compLow.contains("checkbox")) {
+                if (nameLow.contains("think") || nameLow.contains("reason")) {
+                    arr.put(false)
+                } else if (p.hasDefault && p.defaultVal is Boolean) {
+                    arr.put(p.defaultVal)
+                } else {
+                    arr.put(false)
+                }
+            } else if (p.hasDefault && p.defaultVal != null) {
+                when (val dv = p.defaultVal) {
+                    is Boolean -> arr.put(dv)
+                    is Int -> arr.put(dv)
+                    is Long -> arr.put(dv)
+                    is Double -> arr.put(dv)
+                    is String -> arr.put(dv)
+                    is JSONArray -> arr.put(dv)
+                    is JSONObject -> arr.put(dv)
+                    else -> arr.put(dv.toString())
+                }
+            } else if (typeLow.contains("int") || typeLow.contains("float") || typeLow.contains("number")) {
+                arr.put(0)
+            } else if (typeLow.contains("str") || compLow.contains("textbox")) {
+                arr.put("")
+            } else {
+                arr.put(JSONObject.NULL)
+            }
+        }
+        return arr
+    }
+
+    private fun callGradioSpec(spec: GradioEndpointSpec, prompt: String): ApiResult {
+        val dataArr = buildGradioDataArray(spec, prompt)
+
+        if (spec.isUnnamed) {
+            var conn: HttpURLConnection? = null
+            return try {
+                val url = "${spec.baseUrl}${spec.apiPrefix}/run/predict"
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15000
+                    readTimeout = 90000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+                val body = JSONObject().apply {
+                    put("fn_index", spec.fnIndex)
+                    put("data", dataArr)
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { w ->
+                    w.write(body.toString())
+                    w.flush()
+                }
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val resp = if (stream != null) BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() } else ""
+                if (code in 200..299) {
+                    val outArr = JSONObject(resp).optJSONArray("data")
+                    val txt = if (outArr != null) extractTextFromGradioData(outArr, prompt) else ""
+                    if (txt.isNotBlank()) ApiResult(true, code, txt, "")
+                    else ApiResult(false, code, "", "Empty Gradio output")
+                } else {
+                    ApiResult(false, code, "", resp)
+                }
+            } catch (e: Exception) {
+                ApiResult(false, -1, "", e.message ?: "Network error")
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+
+        // Gradio 4/5 Two-Step Call API: POST -> event_id -> GET SSE stream
+        var postConn: HttpURLConnection? = null
+        val eventId: String
+        try {
+            val callUrl = "${spec.baseUrl}${spec.apiPrefix}/call/${spec.endpointName}"
+            postConn = (URL(callUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 15000
+                readTimeout = 30000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            val body = JSONObject().put("data", dataArr)
+            OutputStreamWriter(postConn.outputStream, Charsets.UTF_8).use { w ->
+                w.write(body.toString())
+                w.flush()
+            }
+            val code = postConn.responseCode
+            val stream = if (code in 200..299) postConn.inputStream else postConn.errorStream
+            val resp = if (stream != null) BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() } else ""
+            if (code !in 200..299) {
+                return ApiResult(false, code, "", resp)
+            }
+            eventId = JSONObject(resp).optString("event_id", "").trim()
+            if (eventId.isEmpty()) {
+                return ApiResult(false, code, "", "Missing event_id")
+            }
+        } catch (e: Exception) {
+            return ApiResult(false, -1, "", e.message ?: "Gradio POST failed")
+        } finally {
+            try { postConn?.disconnect() } catch (_: Exception) {}
+        }
+
+        var getConn: HttpURLConnection? = null
+        return try {
+            val sseUrl = "${spec.baseUrl}${spec.apiPrefix}/call/${spec.endpointName}/$eventId"
+            getConn = (URL(sseUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15000
+                readTimeout = 90000
+                setRequestProperty("Accept", "text/event-stream")
+            }
+            val code = getConn.responseCode
+            if (code !in 200..299) {
+                val err = getConn.errorStream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
+                return ApiResult(false, code, "", err)
+            }
+
+            var lastEvent = ""
+            var completedJson = ""
+            var lastGeneratingJson = ""
+            var errPayload = ""
+
+            BufferedReader(InputStreamReader(getConn.inputStream, Charsets.UTF_8)).use { reader ->
+                var line = reader.readLine()
+                while (line != null && !shutdownFlag) {
+                    when {
+                        line.startsWith("event:") -> {
+                            lastEvent = line.substringAfter("event:").trim()
+                        }
+                        line.startsWith("data:") -> {
+                            val d = line.substringAfter("data:").trim()
+                            when (lastEvent) {
+                                "complete" -> {
+                                    completedJson = d
+                                    break
+                                }
+                                "generating" -> {
+                                    lastGeneratingJson = d
+                                }
+                                "error" -> {
+                                    errPayload = d
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    line = reader.readLine()
+                }
+            }
+
+            if (errPayload.isNotBlank()) {
+                return ApiResult(false, 500, "", errPayload)
+            }
+
+            val finalJson = completedJson.ifBlank { lastGeneratingJson }
+            if (finalJson.isBlank()) {
+                return ApiResult(false, code, "", "Empty SSE response")
+            }
+
+            val outArr = JSONArray(finalJson)
+            val reply = extractTextFromGradioData(outArr, prompt)
+            if (reply.isNotBlank()) {
+                ApiResult(true, code, reply, "")
+            } else {
+                ApiResult(false, code, "", "Could not parse Gradio output")
+            }
+        } catch (e: Exception) {
+            ApiResult(false, -1, "", e.message ?: "Gradio stream error")
+        } finally {
+            try { getConn?.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun extractContentField(obj: JSONObject): String {
+        val raw = obj.opt("content") ?: return ""
+        if (raw is String) return raw.trim()
+        if (raw is JSONArray) {
+            val sb = StringBuilder()
+            for (i in 0 until raw.length()) {
+                val part = raw.opt(i)
+                if (part is String) {
+                    sb.append(part)
+                } else if (part is JSONObject) {
+                    val t = part.optString("text", "")
+                    if (t.isNotEmpty()) sb.append(t)
+                }
+            }
+            return sb.toString().trim()
+        }
+        return ""
+    }
+
+    private fun extractTextFromGradioData(arr: JSONArray, sentPrompt: String): String {
+        val candidates = mutableListOf<String>()
+
+        for (i in 0 until arr.length()) {
+            val el = arr.opt(i) ?: continue
+            when (el) {
+                is String -> {
+                    val s = el.trim()
+                    if (s.isNotEmpty() && s != sentPrompt) candidates.add(s)
+                }
+                is JSONArray -> {
+                    if (el.length() > 0) {
+                        for (k in el.length() - 1 downTo 0) {
+                            val item = el.opt(k)
+                            if (item is JSONObject) {
+                                val role = item.optString("role", "")
+                                if (role.equals("assistant", ignoreCase = true) || role.isEmpty()) {
+                                    val c = extractContentField(item)
+                                    if (c.isNotEmpty() && c != sentPrompt) {
+                                        candidates.add(c)
+                                        break
+                                    }
+                                }
+                            } else if (item is JSONArray && item.length() >= 2) {
+                                val bot = item.optString(1, "").trim()
+                                if (bot.isNotEmpty() && bot != sentPrompt) {
+                                    candidates.add(bot)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                is JSONObject -> {
+                    val t = el.optString("text", "").ifBlank {
+                        extractContentField(el).ifBlank { el.optString("value", "") }
+                    }.trim()
+                    if (t.isNotEmpty() && t != sentPrompt) candidates.add(t)
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) return ""
+        val numberedMatch = candidates.firstOrNull { c ->
+            val cl = cleanModelReply(c)
+            cl.contains("[") && cl.split("\n").any { lineRe.containsMatchIn(it) }
+        }
+        return numberedMatch ?: candidates.first()
+    }
+
+    private fun cleanModelReply(raw: String): String {
+        var s = thinkTagRe.replace(raw, "")
+        if (s.contains("<think>", ignoreCase = true)) {
+            s = unclosedThinkRe.replace(s, "")
+        }
+        return s.trim()
+    }
+
+    //==========================================
+    // Gemini মডেল তালিকা, লাইভ চেক ও অনুবাদ
+    //==========================================
     fun fetchTextModels(onDone: (Boolean, List<String>, String) -> Unit) {
         val keys = prefs.getGeminiKeys()
         if (keys.isEmpty()) {
@@ -676,7 +1317,9 @@ class GeminiTranslator(
     private fun parseNumberedOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
         val out = LinkedHashMap<Int, String>()
         val validIds = sentItems.map { it.first }.toSet()
-        for (line in raw.replace("\r", "").split("\n")) {
+        val lines = raw.replace("\r", "").split("\n")
+
+        for (line in lines) {
             val m = lineRe.find(line) ?: continue
             val idx = m.groupValues[1].toIntOrNull() ?: continue
             val txt = m.groupValues[2].trim()
@@ -685,7 +1328,17 @@ class GeminiTranslator(
             }
         }
         if (out.isEmpty()) {
-            val plain = raw.replace("\r", "").split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            for (line in lines) {
+                val m = altLineRe.find(line) ?: continue
+                val idx = m.groupValues[1].toIntOrNull() ?: continue
+                val txt = m.groupValues[2].trim()
+                if (idx in validIds && txt.isNotEmpty()) {
+                    out[idx] = txt
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            val plain = lines.map { it.trim() }.filter { it.isNotEmpty() }
             if (plain.size == sentItems.size) {
                 for (i in sentItems.indices) {
                     out[sentItems[i].first] = plain[i]
