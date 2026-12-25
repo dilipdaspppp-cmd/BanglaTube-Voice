@@ -42,6 +42,10 @@ class PrefsStore(context: Context) {
         get() = sp.getString("google_voice_name", "") ?: ""
         set(v) = sp.edit().putString("google_voice_name", v).apply()
 
+    var colabGradioUrl: String
+        get() = (sp.getString("colab_gradio_url", "") ?: "").trim()
+        set(v) = sp.edit().putString("colab_gradio_url", v.trim()).apply()
+
     var geminiModel: String
         get() = (sp.getString("gemini_model", DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL).trim()
             .ifBlank { DEFAULT_GEMINI_MODEL }
