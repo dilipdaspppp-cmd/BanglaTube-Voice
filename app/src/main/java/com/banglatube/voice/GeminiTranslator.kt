@@ -28,12 +28,13 @@ class GeminiTranslator(
         private const val SYSTEM_PROMPT =
             "You are a fast, natural Bengali (Bangla) subtitle translator for YouTube videos. " +
             "Translate each numbered line into clear, natural spoken Bengali suitable for text-to-speech. " +
-            "Keep the exact [number] prefix for every line. " +
+            "Keep the exact [number] prefix for every line on its own line. " +
             "Do not merge, split, skip, or add lines. Output ONLY the translated numbered lines."
 
         private const val COLAB_PROMPT_PREFIX =
             "Translate each numbered subtitle line below into natural spoken Bengali (Bangla) for voice narration. " +
-            "Keep the exact [number] prefix on every line. Output ONLY the translated numbered lines with no explanation:\n\n"
+            "Keep EVERY numbered item on a SEPARATE line with its exact English digit prefix like [1], [2], [3]. " +
+            "Do NOT merge lines into one paragraph and do NOT add any notes. Output ONLY the translated numbered lines:\n\n"
 
         private val EXCLUDED_MODEL_TAGS = listOf(
             "image", "imagen", "veo", "embedding", "aqa", "tts", "audio",
@@ -76,7 +77,13 @@ class GeminiTranslator(
     private val checkGen = AtomicInteger(0)
     private val keyCooldownUntil = LongArray(4) // 1..3
     private val lineRe = Regex("^\\s*\\[(\\d+)\\]\\s*(.+)$")
-    private val altLineRe = Regex("^\\s*(?:\\[)?(\\d+)(?:\\]|[.:)])\\s*(.+)$")
+    private val altLineRe = Regex("^\\s*(?:\\*\\*)?(?:\\[)?(\\d+)(?:\\]|[.:)])(?:\\*\\*)?\\s*(.+)$")
+    private val bracketMarkerRe = Regex("(?:^|[\\r\\n\\s])\\[(\\d+)\\]\\s*")
+    private val boldBracketRe = Regex("\\*\\*\\s*(\\[[0-9\u09E6-\u09EF]+\\])\\s*\\*\\*")
+    private val bnBracketDigitsRe = Regex("\\[([0-9\u09E6-\u09EF]+)\\]")
+    private val bnLineStartDigitsRe = Regex("(^|\\n)\\s*([0-9\u09E6-\u09EF]+)([.:)])")
+    private val codeFenceRe = Regex("```[a-zA-Z]*\\s*|```")
+    private val multiSpaceRe = Regex("\\s+")
     private val thinkTagRe = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
     private val unclosedThinkRe = Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE)
     private val safeFileRe = Regex("[^A-Za-z0-9_-]")
@@ -345,8 +352,9 @@ class GeminiTranslator(
                         return
                     }
 
+                    // Colab-এ ছোট ব্যাচ (৪–৫টি লাইন) যাতে লোকাল মডেল লাইন মিশিয়ে না ফেলে এবং টাইম সিঙ্ক ঠিক থাকে
                     val batchSize = if (useColab) {
-                        if (translatedIndices.isEmpty()) 8 else 12
+                        if (translatedIndices.isEmpty()) 4 else 5
                     } else {
                         if (translatedIndices.isEmpty()) 10 else 16
                     }
@@ -440,7 +448,7 @@ class GeminiTranslator(
     }
 
     //==========================================
-    // Colab Gradio অটো-ডিটেক্ট ও অনুবাদ ইঞ্জিন
+    // Colab Gradio অটো-ডিটেক্ট ও সিঙ্ক-নিরাপদ অনুবাদ ইঞ্জিন
     //==========================================
     fun testColabGradioUrl(rawUrl: String, onDone: (Boolean, String) -> Unit) {
         val baseUrl = normalizeColabUrl(rawUrl)
@@ -453,14 +461,14 @@ class GeminiTranslator(
             if (shutdownFlag || myCheck != checkGen.get()) return@execute
             cachedGradioSpec = null
             val t0 = System.currentTimeMillis()
-            val testPrompt = COLAB_PROMPT_PREFIX + "[0] Hello, how are you?"
+            val testPrompt = COLAB_PROMPT_PREFIX + "[1] Hello, how are you?"
             val res = executeColabRequest(baseUrl, testPrompt)
             val ms = System.currentTimeMillis() - t0
             if (shutdownFlag || myCheck != checkGen.get()) return@execute
 
             if (res.ok) {
                 val cleaned = cleanModelReply(res.text)
-                val parsed = parseNumberedOutput(cleaned, listOf(0 to "Hello, how are you?"))
+                val parsed = parseColabOutput(cleaned, listOf(0 to "Hello, how are you?"))
                 val sample = (parsed[0] ?: cleaned).replace("\n", " ").take(45)
                 val secStr = String.format(Locale.US, "%.1f", ms / 1000.0)
                 onDone(true, "✅ Colab যুক্ত হয়েছে (${secStr}s) · নমুনা: $sample")
@@ -476,10 +484,13 @@ class GeminiTranslator(
         val baseUrl = normalizeColabUrl(prefs.colabGradioUrl)
         if (baseUrl.isEmpty()) return BatchOutcome(null)
 
+        // প্রতি ব্যাচে সবসময় [1], [2], [3]... করে পাঠানো (যাতে লোকাল মডেল বড় নম্বর দেখে গুলিয়ে না ফেলে)
         val prompt = buildString {
             append(COLAB_PROMPT_PREFIX)
-            for ((idx, txt) in items) {
-                append('[').append(idx).append("] ").append(txt.replace('\n', ' ')).append('\n')
+            for (i in items.indices) {
+                append('[').append(i + 1).append("] ")
+                    .append(items[i].second.replace('\n', ' '))
+                    .append('\n')
             }
         }.trim()
 
@@ -490,7 +501,7 @@ class GeminiTranslator(
         }
         if (res.ok) {
             val cleaned = cleanModelReply(res.text)
-            val parsed = parseNumberedOutput(cleaned, items)
+            val parsed = parseColabOutput(cleaned, items)
             if (parsed.isNotEmpty()) return BatchOutcome(parsed)
         }
         return BatchOutcome(null)
@@ -990,10 +1001,22 @@ class GeminiTranslator(
 
         if (candidates.isEmpty()) return ""
         val numberedMatch = candidates.firstOrNull { c ->
-            val cl = cleanModelReply(c)
-            cl.contains("[") && cl.split("\n").any { lineRe.containsMatchIn(it) }
+            val cl = normalizeMarkers(cleanModelReply(c))
+            bracketMarkerRe.containsMatchIn(cl)
         }
         return numberedMatch ?: candidates.first()
+    }
+
+    private fun bnDigitsToAscii(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            if (ch in '\u09E6'..'\u09EF') {
+                sb.append(('0'.code + (ch.code - '\u09E6'.code)).toChar())
+            } else {
+                sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     private fun cleanModelReply(raw: String): String {
@@ -1001,7 +1024,199 @@ class GeminiTranslator(
         if (s.contains("<think>", ignoreCase = true)) {
             s = unclosedThinkRe.replace(s, "")
         }
-        return s.trim()
+        s = codeFenceRe.replace(s, "")
+        return s.replace("\r", "").trim()
+    }
+
+    private fun normalizeMarkers(raw: String): String {
+        var s = boldBracketRe.replace(raw, "$1")
+        s = bnBracketDigitsRe.replace(s) { m -> "[${bnDigitsToAscii(m.groupValues[1])}]" }
+        s = bnLineStartDigitsRe.replace(s) { m -> "${m.groupValues[1]}${bnDigitsToAscii(m.groupValues[2])}${m.groupValues[3]}" }
+        return s
+    }
+
+    private fun cleanCueSlice(raw: String, cutAtBlankLine: Boolean): String {
+        val base = if (cutAtBlankLine) raw.substringBefore("\n\n") else raw
+        return multiSpaceRe.replace(base.replace('\n', ' '), " ")
+            .trim()
+            .removePrefix(":")
+            .removePrefix("-")
+            .trim()
+    }
+
+    private fun splitSentencesKeepingPunct(text: String): List<String> {
+        val out = mutableListOf<String>()
+        val sb = StringBuilder()
+        for (i in text.indices) {
+            val ch = text[i]
+            sb.append(ch)
+            val isEnd = (ch == '।' || ch == '?' || ch == '!' || ch == '؟') ||
+                (ch == '.' && (i + 1 >= text.length || text[i + 1].isWhitespace()))
+            if (isEnd) {
+                val s = sb.toString().trim()
+                if (s.isNotEmpty()) out.add(s)
+                sb.setLength(0)
+            }
+        }
+        val rem = sb.toString().trim()
+        if (rem.isNotEmpty()) out.add(rem)
+        return out
+    }
+
+    private fun distributeSegments(
+        segments: List<String>,
+        sentItems: List<Pair<Int, String>>
+    ): Map<Int, String> {
+        val out = LinkedHashMap<Int, String>()
+        if (segments.isEmpty() || sentItems.isEmpty()) return out
+
+        val n = sentItems.size
+        val m = segments.size
+
+        if (m <= n) {
+            for (i in 0 until m) {
+                out[sentItems[i].first] = segments[i]
+            }
+            return out
+        }
+
+        val totalSrc = sentItems.sumOf { it.second.length.coerceAtLeast(1) }.toDouble()
+        val totalSeg = segments.sumOf { it.length.coerceAtLeast(1) }.toDouble()
+        var segPos = 0
+
+        for (i in 0 until n) {
+            if (segPos >= m) break
+            if (i == n - 1) {
+                out[sentItems[i].first] = segments.subList(segPos, m).joinToString(" ")
+                break
+            }
+            val remainingItemsAfter = (n - 1) - i
+            val targetChars = (sentItems[i].second.length.coerceAtLeast(1) / totalSrc) * totalSeg
+            val sb = StringBuilder(segments[segPos])
+            segPos++
+            while (segPos < m - remainingItemsAfter) {
+                val nextLen = segments[segPos].length
+                val distNow = kotlin.math.abs(sb.length - targetChars)
+                val distWithNext = kotlin.math.abs((sb.length + 1 + nextLen) - targetChars)
+                if (distWithNext < distNow) {
+                    sb.append(' ').append(segments[segPos])
+                    segPos++
+                } else {
+                    break
+                }
+            }
+            out[sentItems[i].first] = sb.toString().trim()
+        }
+        return out
+    }
+
+    private fun extractByBracketMarkers(
+        text: String,
+        validIds: Set<Int>,
+        requireAscending: Boolean
+    ): Map<Int, String> {
+        val out = LinkedHashMap<Int, String>()
+        val matches = mutableListOf<Pair<Int, MatchResult>>()
+        val seen = HashSet<Int>()
+        var lastId = Int.MIN_VALUE
+
+        for (m in bracketMarkerRe.findAll(text)) {
+            val id = m.groupValues[1].toIntOrNull() ?: continue
+            if (id !in validIds || id in seen) continue
+            if (requireAscending && id < lastId) continue
+            seen.add(id)
+            lastId = id
+            matches.add(id to m)
+        }
+
+        for (k in matches.indices) {
+            val (id, curMatch) = matches[k]
+            val startPos = curMatch.range.last + 1
+            val isLast = (k == matches.size - 1)
+            val endPos = if (!isLast) matches[k + 1].second.range.first else text.length
+            if (startPos < endPos && startPos <= text.length) {
+                val slice = cleanCueSlice(text.substring(startPos, endPos), cutAtBlankLine = isLast)
+                if (slice.isNotEmpty()) {
+                    out[id] = slice
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseColabOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
+        if (sentItems.isEmpty()) return emptyMap()
+        val text = normalizeMarkers(raw)
+        val n = sentItems.size
+
+        // ১. এক লাইনে বা একাধিক লাইনে থাকা [1]..[N] (অথবা 0-based [0]..[N-1]) আলাদা করে ধরা
+        val oneBasedIds = (1..n).toSet()
+        val zeroBasedIds = (0 until n).toSet()
+        val oneBasedMap = extractByBracketMarkers(text, oneBasedIds, requireAscending = true)
+        val zeroBasedMap = extractByBracketMarkers(text, zeroBasedIds, requireAscending = true)
+
+        val mapped = LinkedHashMap<Int, String>()
+        if (zeroBasedMap.containsKey(0) && zeroBasedMap.size > oneBasedMap.size) {
+            for ((localIdx, txt) in zeroBasedMap) {
+                if (localIdx in 0 until n) mapped[sentItems[localIdx].first] = txt
+            }
+        } else if (oneBasedMap.isNotEmpty()) {
+            for ((localNum, txt) in oneBasedMap) {
+                if (localNum in 1..n) mapped[sentItems[localNum - 1].first] = txt
+            }
+        }
+
+        // ২. ব্র্যাকেট না থাকলে "1. ..." বা "1) ..." ফরম্যাট ধরা
+        if (mapped.isEmpty()) {
+            val lines = text.split("\n")
+            val altOne = LinkedHashMap<Int, String>()
+            val altZero = LinkedHashMap<Int, String>()
+            for (line in lines) {
+                val m = altLineRe.find(line) ?: continue
+                val num = m.groupValues[1].toIntOrNull() ?: continue
+                val txt = cleanCueSlice(m.groupValues[2], cutAtBlankLine = false)
+                if (txt.isEmpty()) continue
+                if (num in 1..n && num !in altOne) altOne[num] = txt
+                if (num in 0 until n && num !in altZero) altZero[num] = txt
+            }
+            if (altZero.containsKey(0) && altZero.size > altOne.size) {
+                for ((localIdx, txt) in altZero) mapped[sentItems[localIdx].first] = txt
+            } else if (altOne.isNotEmpty()) {
+                for ((localNum, txt) in altOne) mapped[sentItems[localNum - 1].first] = txt
+            }
+        }
+
+        // ৩. প্যারাগ্রাফ মার্জ গার্ড: সব লাইন [1]-এ ঢুকে গেলে বাক্য কেটে আসল টাইমস্ট্যাম্পগুলোতে ভাগ করে দেওয়া
+        if (n > 1 && mapped.size == 1) {
+            val singleText = mapped.values.first()
+            val sentences = splitSentencesKeepingPunct(singleText)
+            val firstSrcLen = sentItems[0].second.length.coerceAtLeast(1)
+            if (sentences.size >= n || (sentences.size >= 2 && singleText.length > firstSrcLen * 2 + 25)) {
+                return distributeSegments(sentences, sentItems)
+            }
+        }
+
+        if (mapped.isNotEmpty()) return mapped
+
+        // ৪. মডেল কোনো নম্বর না দিয়েই অনুবাদ করলে লাইন বা বাক্য অনুযায়ী ভাগ করা
+        val plainLines = text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+        if (plainLines.size == n) {
+            for (i in 0 until n) {
+                mapped[sentItems[i].first] = plainLines[i]
+            }
+            return mapped
+        }
+        if (n == 1) {
+            val single = cleanCueSlice(text, cutAtBlankLine = true)
+            if (single.isNotEmpty()) mapped[sentItems[0].first] = single
+            return mapped
+        }
+        val flat = cleanCueSlice(text.replace("\n", " "), cutAtBlankLine = false)
+        val sentences = splitSentencesKeepingPunct(flat)
+        if (sentences.size >= 2) {
+            return distributeSegments(sentences, sentItems)
+        }
+        return emptyMap()
     }
 
     //==========================================
@@ -1315,26 +1530,30 @@ class GeminiTranslator(
     }
 
     private fun parseNumberedOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
-        val out = LinkedHashMap<Int, String>()
+        val text = normalizeMarkers(cleanModelReply(raw))
         val validIds = sentItems.map { it.first }.toSet()
-        val lines = raw.replace("\r", "").split("\n")
 
+        val bracketOut = extractByBracketMarkers(text, validIds, requireAscending = false)
+        if (bracketOut.isNotEmpty()) {
+            if (sentItems.size > 1 && bracketOut.size == 1) {
+                val onlyTxt = bracketOut.values.first()
+                val sents = splitSentencesKeepingPunct(onlyTxt)
+                val firstSrcLen = sentItems[0].second.length.coerceAtLeast(1)
+                if (sents.size >= sentItems.size || (sents.size >= 2 && onlyTxt.length > firstSrcLen * 2 + 25)) {
+                    return distributeSegments(sents, sentItems)
+                }
+            }
+            return bracketOut
+        }
+
+        val out = LinkedHashMap<Int, String>()
+        val lines = text.split("\n")
         for (line in lines) {
-            val m = lineRe.find(line) ?: continue
+            val m = lineRe.find(line) ?: altLineRe.find(line) ?: continue
             val idx = m.groupValues[1].toIntOrNull() ?: continue
-            val txt = m.groupValues[2].trim()
+            val txt = cleanCueSlice(m.groupValues[2], cutAtBlankLine = false)
             if (idx in validIds && txt.isNotEmpty()) {
                 out[idx] = txt
-            }
-        }
-        if (out.isEmpty()) {
-            for (line in lines) {
-                val m = altLineRe.find(line) ?: continue
-                val idx = m.groupValues[1].toIntOrNull() ?: continue
-                val txt = m.groupValues[2].trim()
-                if (idx in validIds && txt.isNotEmpty()) {
-                    out[idx] = txt
-                }
             }
         }
         if (out.isEmpty()) {
