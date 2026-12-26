@@ -22,6 +22,10 @@ object SubtitleEngine {
     private val XML_TEXT_RE = Regex("<text[^>]*start=\"([0-9.]+)\"(?:[^>]*dur=\"([0-9.]+)\")?[^>]*>(.*?)</text>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val XML_P_RE = Regex("<p[^>]*t=\"(\\d+)\"(?:[^>]*d=\"(\\d+)\")?[^>]*>(.*?)</p>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
     private val SENTENCE_END_RE = Regex("[।.?!؟…\"'”’)\\]]\\s*$")
+    private val CLAUSE_STARTER_RE = Regex(
+        "^(?:and|but|so|because|however|then|now|actually|well|also|while|although|whereas|meanwhile|therefore|otherwise|instead|still|yet|or)\\b",
+        RegexOption.IGNORE_CASE
+    )
     private val DEC_ENTITY_RE = Regex("&#(\\d+);")
     private val HEX_ENTITY_RE = Regex("&#x([0-9a-fA-F]+);")
 
@@ -50,17 +54,35 @@ object SubtitleEngine {
             val events = root.optJSONArray("events") ?: return emptyList()
             for (i in 0 until events.length()) {
                 val ev = events.optJSONObject(i) ?: continue
+                // tStartMs না থাকলে সেটি ফাঁকা উইন্ডো ইভেন্ট — বাদ দেওয়া হচ্ছে যাতে ০:০০-এ জমা না হয়
+                if (!ev.has("tStartMs")) continue
                 val segs = ev.optJSONArray("segs") ?: continue
                 val sb = StringBuilder()
+                var maxOffsetMs = -1L
                 for (j in 0 until segs.length()) {
                     val seg = segs.optJSONObject(j) ?: continue
-                    sb.append(seg.optString("utf8", ""))
+                    val u = seg.optString("utf8", "")
+                    if (u.isNotEmpty()) {
+                        sb.append(u)
+                        if (u.isNotBlank() && seg.has("tOffsetMs")) {
+                            val off = seg.optLong("tOffsetMs", -1L)
+                            if (off > maxOffsetMs) maxOffsetMs = off
+                        }
+                    }
                 }
                 val txt = cleanLine(sb.toString())
                 if (txt.isEmpty()) continue
-                val startSec = ev.optLong("tStartMs", 0L) / 1000.0
-                val durMs = ev.optLong("dDurationMs", 2500L).coerceAtLeast(300L)
-                raw.add(RawCue(startSec, startSec + durMs / 1000.0, txt))
+                val startMs = ev.optLong("tStartMs", -1L)
+                if (startMs < 0L) continue
+                val rawDurMs = ev.optLong("dDurationMs", 2500L).coerceAtLeast(300L)
+                // ইউটিউব ASR-এ স্ক্রলিংয়ের কারণে dDurationMs দ্বিগুণ থাকে; tOffsetMs দিয়ে আসল বলার শেষ সময় নেওয়া হচ্ছে
+                val speechDurMs = if (maxOffsetMs > 0L) {
+                    minOf(rawDurMs, maxOffsetMs + 420L).coerceAtLeast(350L)
+                } else {
+                    rawDurMs
+                }
+                val startSec = startMs / 1000.0
+                raw.add(RawCue(startSec, startSec + speechDurMs / 1000.0, txt))
             }
         } catch (_: Exception) {
             return emptyList()
@@ -178,20 +200,38 @@ object SubtitleEngine {
 
         if (filtered.isEmpty()) return emptyList()
 
-        val merged = mutableListOf<RawCue>()
-        var curStart = filtered[0].start
-        var curEnd = filtered[0].end
-        var curText = filtered[0].text
+        // ওভারল্যাপিং সময় কেটে দেওয়া যাতে আগের লাইনের বাড়তি সময় পরের লাইনের বিরতি ঢেকে না দেয়
+        val trimmed = mutableListOf<RawCue>()
+        for (i in filtered.indices) {
+            val cur = filtered[i]
+            val nextStart = if (i + 1 < filtered.size) filtered[i + 1].start else Double.MAX_VALUE
+            val clampedEnd = if (cur.end > nextStart && nextStart > cur.start + 0.15) {
+                nextStart
+            } else {
+                cur.end
+            }
+            trimmed.add(RawCue(cur.start, maxOf(clampedEnd, cur.start + 0.2), cur.text))
+        }
 
-        for (i in 1 until filtered.size) {
-            val nxt = filtered[i]
+        // পূর্ণ ও অর্থবহ একটি করে বাক্য তৈরি (৩-৪টি বাক্য একসাথে জমে ৯.৫ সেকেন্ডের বড় ব্লক হবে না)
+        val merged = mutableListOf<RawCue>()
+        var curStart = trimmed[0].start
+        var curEnd = trimmed[0].end
+        var curText = trimmed[0].text
+
+        for (i in 1 until trimmed.size) {
+            val nxt = trimmed[i]
             val gap = nxt.start - curEnd
             val combinedDur = nxt.end - curStart
             val endsSentence = SENTENCE_END_RE.containsMatchIn(curText)
+            val naturalClauseBreak = (combinedDur >= 3.8 || curText.length >= 60) &&
+                CLAUSE_STARTER_RE.containsMatchIn(nxt.text)
+
             val canMerge = !endsSentence &&
-                gap < 0.75 &&
-                combinedDur <= 9.5 &&
-                (curText.length + nxt.text.length) <= 170
+                !naturalClauseBreak &&
+                gap < 0.45 &&
+                combinedDur <= 6.2 &&
+                (curText.length + nxt.text.length) <= 115
 
             if (canMerge) {
                 curText = dedupAppend(curText, nxt.text)
@@ -215,11 +255,12 @@ object SubtitleEngine {
 
         for (i in result.indices) {
             val cur = result[i]
-            val nextStart = if (i + 1 < result.size) result[i + 1].start else cur.end + 3.0
+            val nextStart = if (i + 1 < result.size) result[i + 1].start else cur.end + 2.5
+            val minEnd = maxOf(cur.end, cur.start + 0.5)
             cur.slotEnd = if (nextStart > cur.start + 0.35) {
-                minOf(nextStart - 0.04, maxOf(cur.end, cur.start + 0.5) + 1.5)
+                minOf(nextStart - 0.04, minEnd + 0.65)
             } else {
-                maxOf(cur.end, cur.start + 0.5)
+                minEnd
             }
         }
         return result
