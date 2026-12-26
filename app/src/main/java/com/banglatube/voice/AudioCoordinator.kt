@@ -2,6 +2,7 @@ package com.banglatube.voice
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
@@ -46,6 +47,7 @@ class AudioCoordinator(
     @Volatile private var latestVideoTime: Double = 0.0
 
     private val cachedFiles = ConcurrentHashMap<Int, File>()
+    private val cachedDurations = ConcurrentHashMap<Int, Double>()
     private val inFlight = mutableSetOf<Int>()
 
     private var mediaPlayer: MediaPlayer? = null
@@ -323,6 +325,7 @@ class AudioCoordinator(
                     val old = updated[idx]
                     updated[idx] = Cue(old.start, old.end, pair.first, pair.second, old.slotEnd, true)
                     cachedFiles.remove(idx)?.delete()
+                    cachedDurations.remove(idx)
                     changed = true
                 }
             }
@@ -382,6 +385,20 @@ class AudioCoordinator(
                 }
             }
         }
+    }
+
+    private fun computeDubbingLeadDelay(cue: Cue, audioDur: Double): Double {
+        if (audioDur <= 0.1) return 0.0
+        val cueSpan = (cue.end - cue.start).coerceAtLeast(0.5)
+        val slotSpan = (cue.slotEnd - cue.start).coerceAtLeast(cueSpan)
+        val baseSpd = prefs.baseSpeed.toDouble().coerceAtLeast(0.85)
+        val gentleFloor = minOf(baseSpd, 0.88)
+        val gentleSpd = (baseSpd - 0.10).coerceAtLeast(gentleFloor)
+        val estSpokenDur = audioDur / gentleSpd
+        val excess = cueSpan - estSpokenDur
+        if (excess <= 0.35) return 0.0
+        val maxSafeDelay = (slotSpan - estSpokenDur - 0.15).coerceAtLeast(0.0)
+        return minOf(0.65, excess * 0.35, maxSafeDelay).coerceAtLeast(0.0)
     }
 
     fun onVideoTick(videoId: String, currentTime: Double, isPaused: Boolean, isAd: Boolean) {
@@ -474,11 +491,19 @@ class AudioCoordinator(
 
                 if (!isSpeaking && idx != lastPlayedIndex) {
                     if (directSpeakMode) {
-                        playCueDirect(idx, cue, currentTime)
+                        val estDur = maxOf(0.8, cue.spokenText.length * 0.085)
+                        val delay = computeDubbingLeadDelay(cue, estDur)
+                        if (currentTime >= cue.start + delay) {
+                            playCueDirect(idx, cue, currentTime)
+                        }
                     } else {
                         val file = cachedFiles[idx]
                         if (file != null && file.exists() && file.length() > 100) {
-                            playCueFromFile(idx, cue, file, currentTime)
+                            val dur = cachedDurations[idx] ?: 0.0
+                            val delay = computeDubbingLeadDelay(cue, dur)
+                            if (currentTime >= cue.start + delay) {
+                                playCueFromFile(idx, cue, file, currentTime)
+                            }
                         } else {
                             ensureSynthesized(idx, cue, sessionToken)
                         }
@@ -505,10 +530,11 @@ class AudioCoordinator(
         val list = cues
         for (i in list.indices) {
             val c = list[i]
-            if (t >= c.start - 0.18 && t < c.slotEnd - 0.04) {
+            // বক্তা বলার আগে নয় — ঠিক সময় শুরু হলেই বাক্যটি ধরবে
+            if (t >= c.start - 0.02 && t < c.slotEnd - 0.04) {
                 return i
             }
-            if (c.start > t + 0.25) break
+            if (c.start > t + 0.15) break
         }
         return -1
     }
@@ -546,7 +572,22 @@ class AudioCoordinator(
         for (k in keys) {
             if (k < keepFrom) {
                 cachedFiles.remove(k)?.delete()
+                cachedDurations.remove(k)
             }
+        }
+    }
+
+    private fun readAudioDurationSec(file: File): Double {
+        var mmr: MediaMetadataRetriever? = null
+        return try {
+            mmr = MediaMetadataRetriever()
+            mmr.setDataSource(file.absolutePath)
+            val ms = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (ms > 0L) ms / 1000.0 else 0.0
+        } catch (_: Exception) {
+            0.0
+        } finally {
+            try { mmr?.release() } catch (_: Exception) {}
         }
     }
 
@@ -564,6 +605,10 @@ class AudioCoordinator(
                 val ok = synthesizeWithGoogleTts(cue.spokenText, wav)
                 if (ok && !released && token == sessionToken) {
                     synthFailCount = 0
+                    val durSec = readAudioDurationSec(wav)
+                    if (durSec > 0.0) {
+                        cachedDurations[idx] = durSec
+                    }
                     cachedFiles[idx] = wav
                 } else if (!released && token == sessionToken) {
                     synthFailCount++
@@ -615,8 +660,10 @@ class AudioCoordinator(
         val baseSpd = prefs.baseSpeed
         val maxSpd = maxOf(prefs.maxSpeed, baseSpd)
 
-        return if (rawRatio <= baseSpd) {
-            Pair(baseSpd, 1.0f)
+        return if (rawRatio < baseSpd) {
+            // বাংলা বাক্য ইংরেজির চেয়ে ছোট হলে স্বাভাবিক সীমায় ধীরস্থির বলা (baseSpd ০.৮৫× হলেও নিরাপদ)
+            val gentleFloor = minOf(baseSpd, (baseSpd - 0.12f).coerceAtLeast(0.88f))
+            Pair(rawRatio.coerceIn(gentleFloor, baseSpd), 1.0f)
         } else if (rawRatio <= maxSpd) {
             Pair(rawRatio, 1.0f)
         } else {
@@ -775,6 +822,7 @@ class AudioCoordinator(
 
     private fun clearCacheFiles() {
         cachedFiles.clear()
+        cachedDurations.clear()
         synchronized(inFlight) { inFlight.clear() }
         cacheRoot.listFiles()?.forEach { try { it.delete() } catch (_: Exception) {} }
     }
