@@ -26,13 +26,15 @@ class GeminiTranslator(
     companion object {
         private const val MAX_CACHED_VIDEOS = 15
         private const val SYSTEM_PROMPT =
-            "You are a fast, natural Bengali (Bangla) subtitle translator for YouTube videos. " +
-            "Translate each numbered line into clear, natural spoken Bengali suitable for text-to-speech. " +
-            "Keep the exact [number] prefix for every line on its own line. " +
+            "You are a natural Bengali (Bangla) dubbing translator for YouTube videos. " +
+            "Translate each numbered line into complete, smooth, natural spoken Bengali suitable for voice-over. " +
+            "Use the surrounding lines for context so every line flows naturally in Bengali grammar instead of literal English word order. " +
+            "Keep EVERY numbered item on its own separate line with its exact English digit prefix like [1], [2], [3]. " +
             "Do not merge, split, skip, or add lines. Output ONLY the translated numbered lines."
 
         private const val COLAB_PROMPT_PREFIX =
-            "Translate each numbered subtitle line below into natural spoken Bengali (Bangla) for voice narration. " +
+            "Translate each numbered subtitle line below into natural, smooth spoken Bengali (Bangla) for voice dubbing. " +
+            "Use surrounding lines for context so the Bengali sounds complete and natural, not choppy. " +
             "Keep EVERY numbered item on a SEPARATE line with its exact English digit prefix like [1], [2], [3]. " +
             "Do NOT merge lines into one paragraph and do NOT add any notes. Output ONLY the translated numbered lines:\n\n"
 
@@ -68,7 +70,8 @@ class GeminiTranslator(
         val params: List<GradioParamSpec>
     )
 
-    private val transCacheDir = File(context.applicationContext.filesDir, "btv_trans_cache").apply { mkdirs() }
+    // নতুন ক্যাশ ফোল্ডার (v2) যাতে আগের বড়-ব্লকের ভুল সিঙ্ক ক্যাশ আর লোড না হয়
+    private val transCacheDir = File(context.applicationContext.filesDir, "btv_trans_cache_v2").apply { mkdirs() }
     private val cacheFileLock = Any()
 
     private val translationExecutor = Executors.newSingleThreadExecutor()
@@ -76,7 +79,6 @@ class GeminiTranslator(
     private val generation = AtomicInteger(0)
     private val checkGen = AtomicInteger(0)
     private val keyCooldownUntil = LongArray(4) // 1..3
-    private val lineRe = Regex("^\\s*\\[(\\d+)\\]\\s*(.+)$")
     private val altLineRe = Regex("^\\s*(?:\\*\\*)?(?:\\[)?(\\d+)(?:\\]|[.:)])(?:\\*\\*)?\\s*(.+)$")
     private val bracketMarkerRe = Regex("(?:^|[\\r\\n\\s])\\[(\\d+)\\]\\s*")
     private val boldBracketRe = Regex("\\*\\*\\s*(\\[[0-9\u09E6-\u09EF]+\\])\\s*\\*\\*")
@@ -105,6 +107,18 @@ class GeminiTranslator(
     @Volatile private var cachedGradioSpec: GradioEndpointSpec? = null
     @Volatile private var currentKeySlot = 1
     @Volatile private var shutdownFlag = false
+
+    init {
+        // পুরোনো ভার্সনের (v1.8–v2.0) ক্যাশ থাকলে স্বয়ংক্রিয়ভাবে পরিষ্কার করে দেওয়া
+        try {
+            val oldDir = File(context.applicationContext.filesDir, "btv_trans_cache")
+            if (oldDir.exists() && oldDir.isDirectory) {
+                oldDir.listFiles()?.forEach { try { it.delete() } catch (_: Exception) {} }
+                oldDir.delete()
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     fun normalizeColabUrl(raw: String): String {
         val trimmed = raw.trim().substringBefore("?").substringBefore("#").trimEnd('/')
@@ -352,11 +366,11 @@ class GeminiTranslator(
                         return
                     }
 
-                    // Colab-এ ছোট ব্যাচ (৪–৫টি লাইন) যাতে লোকাল মডেল লাইন মিশিয়ে না ফেলে এবং টাইম সিঙ্ক ঠিক থাকে
+                    // প্রসঙ্গ বোঝার জন্য যথেষ্ট লাইন, আবার লাইন মেশানো এড়াতে নিয়ন্ত্রিত ব্যাচ সাইজ
                     val batchSize = if (useColab) {
-                        if (translatedIndices.isEmpty()) 4 else 5
+                        if (translatedIndices.isEmpty()) 5 else 6
                     } else {
-                        if (translatedIndices.isEmpty()) 10 else 16
+                        if (translatedIndices.isEmpty()) 8 else 10
                     }
                     val picked = mutableListOf<Pair<Int, String>>()
                     var idx = firstMissing
@@ -468,7 +482,7 @@ class GeminiTranslator(
 
             if (res.ok) {
                 val cleaned = cleanModelReply(res.text)
-                val parsed = parseColabOutput(cleaned, listOf(0 to "Hello, how are you?"))
+                val parsed = parseLocalNumberedOutput(cleaned, listOf(0 to "Hello, how are you?"))
                 val sample = (parsed[0] ?: cleaned).replace("\n", " ").take(45)
                 val secStr = String.format(Locale.US, "%.1f", ms / 1000.0)
                 onDone(true, "✅ Colab যুক্ত হয়েছে (${secStr}s) · নমুনা: $sample")
@@ -480,19 +494,21 @@ class GeminiTranslator(
         }
     }
 
-    private fun translateBatchWithColab(items: List<Pair<Int, String>>): BatchOutcome {
-        val baseUrl = normalizeColabUrl(prefs.colabGradioUrl)
-        if (baseUrl.isEmpty()) return BatchOutcome(null)
-
-        // প্রতি ব্যাচে সবসময় [1], [2], [3]... করে পাঠানো (যাতে লোকাল মডেল বড় নম্বর দেখে গুলিয়ে না ফেলে)
-        val prompt = buildString {
-            append(COLAB_PROMPT_PREFIX)
+    private fun buildLocalNumberedLines(items: List<Pair<Int, String>>): String {
+        return buildString {
             for (i in items.indices) {
                 append('[').append(i + 1).append("] ")
                     .append(items[i].second.replace('\n', ' '))
                     .append('\n')
             }
         }.trim()
+    }
+
+    private fun translateBatchWithColab(items: List<Pair<Int, String>>): BatchOutcome {
+        val baseUrl = normalizeColabUrl(prefs.colabGradioUrl)
+        if (baseUrl.isEmpty()) return BatchOutcome(null)
+
+        val prompt = COLAB_PROMPT_PREFIX + buildLocalNumberedLines(items)
 
         var res = executeColabRequest(baseUrl, prompt)
         if (!res.ok && (res.code == 404 || res.code == 422 || res.code == 500 || res.code == -1)) {
@@ -501,7 +517,7 @@ class GeminiTranslator(
         }
         if (res.ok) {
             val cleaned = cleanModelReply(res.text)
-            val parsed = parseColabOutput(cleaned, items)
+            val parsed = parseLocalNumberedOutput(cleaned, items)
             if (parsed.isNotEmpty()) return BatchOutcome(parsed)
         }
         return BatchOutcome(null)
@@ -1144,12 +1160,12 @@ class GeminiTranslator(
         return out
     }
 
-    private fun parseColabOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
+    // Gemini ও Colab — দুটোর জন্যই একক ও নিখুঁত [1]..[N] পার্সার ও প্যারাগ্রাফ মার্জ গার্ড
+    private fun parseLocalNumberedOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
         if (sentItems.isEmpty()) return emptyMap()
-        val text = normalizeMarkers(raw)
+        val text = normalizeMarkers(cleanModelReply(raw))
         val n = sentItems.size
 
-        // ১. এক লাইনে বা একাধিক লাইনে থাকা [1]..[N] (অথবা 0-based [0]..[N-1]) আলাদা করে ধরা
         val oneBasedIds = (1..n).toSet()
         val zeroBasedIds = (0 until n).toSet()
         val oneBasedMap = extractByBracketMarkers(text, oneBasedIds, requireAscending = true)
@@ -1166,7 +1182,6 @@ class GeminiTranslator(
             }
         }
 
-        // ২. ব্র্যাকেট না থাকলে "1. ..." বা "1) ..." ফরম্যাট ধরা
         if (mapped.isEmpty()) {
             val lines = text.split("\n")
             val altOne = LinkedHashMap<Int, String>()
@@ -1186,7 +1201,7 @@ class GeminiTranslator(
             }
         }
 
-        // ৩. প্যারাগ্রাফ মার্জ গার্ড: সব লাইন [1]-এ ঢুকে গেলে বাক্য কেটে আসল টাইমস্ট্যাম্পগুলোতে ভাগ করে দেওয়া
+        // সব লাইন মিলিয়ে [1]-এ ঢুকে পড়লে বাক্য কেটে আসল টাইমস্ট্যাম্পগুলোতে ভাগ করে দেওয়া
         if (n > 1 && mapped.size == 1) {
             val singleText = mapped.values.first()
             val sentences = splitSentencesKeepingPunct(singleText)
@@ -1198,7 +1213,6 @@ class GeminiTranslator(
 
         if (mapped.isNotEmpty()) return mapped
 
-        // ৪. মডেল কোনো নম্বর না দিয়েই অনুবাদ করলে লাইন বা বাক্য অনুযায়ী ভাগ করা
         val plainLines = text.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
         if (plainLines.size == n) {
             for (i in 0 until n) {
@@ -1347,7 +1361,7 @@ class GeminiTranslator(
                 if (shutdownFlag || myCheck != checkGen.get()) return@execute
                 val t0 = System.currentTimeMillis()
                 prefs.incrementApiUsage(slot)
-                val res = executeHttpRequest(cleanModel, key, "[0] Hello")
+                val res = executeHttpRequest(cleanModel, key, "[1] Hello")
                 val ms = System.currentTimeMillis() - t0
                 if (shutdownFlag || myCheck != checkGen.get()) return@execute
 
@@ -1396,11 +1410,7 @@ class GeminiTranslator(
         if (keys.isEmpty()) return BatchOutcome(null)
         val model = prefs.geminiModel
 
-        val prompt = buildString {
-            for ((idx, txt) in items) {
-                append('[').append(idx).append("] ").append(txt.replace('\n', ' ')).append('\n')
-            }
-        }.trim()
+        val prompt = buildLocalNumberedLines(items)
 
         val now = System.currentTimeMillis()
         val ordered = mutableListOf<Pair<Int, String>>()
@@ -1419,7 +1429,7 @@ class GeminiTranslator(
             val res = executeHttpRequest(model, key, prompt)
 
             if (res.ok) {
-                val parsed = parseNumberedOutput(res.text, items)
+                val parsed = parseLocalNumberedOutput(res.text, items)
                 if (parsed.isNotEmpty()) return BatchOutcome(parsed)
             } else if (res.code == 404) {
                 callback.onStatusNotice("মডেল '$model' বন্ধ বা পাওয়া যায়নি (404) — ⚙ সেটিংস থেকে অন্য চালু মডেল সিলেক্ট করুন")
@@ -1443,7 +1453,7 @@ class GeminiTranslator(
                 prefs.incrementApiUsage(slot)
                 val retry = executeHttpRequest(model, key, prompt)
                 if (retry.ok) {
-                    val parsed = parseNumberedOutput(retry.text, items)
+                    val parsed = parseLocalNumberedOutput(retry.text, items)
                     if (parsed.isNotEmpty()) return BatchOutcome(parsed)
                 }
             }
@@ -1527,44 +1537,6 @@ class GeminiTranslator(
         } catch (_: Exception) {
             ""
         }
-    }
-
-    private fun parseNumberedOutput(raw: String, sentItems: List<Pair<Int, String>>): Map<Int, String> {
-        val text = normalizeMarkers(cleanModelReply(raw))
-        val validIds = sentItems.map { it.first }.toSet()
-
-        val bracketOut = extractByBracketMarkers(text, validIds, requireAscending = false)
-        if (bracketOut.isNotEmpty()) {
-            if (sentItems.size > 1 && bracketOut.size == 1) {
-                val onlyTxt = bracketOut.values.first()
-                val sents = splitSentencesKeepingPunct(onlyTxt)
-                val firstSrcLen = sentItems[0].second.length.coerceAtLeast(1)
-                if (sents.size >= sentItems.size || (sents.size >= 2 && onlyTxt.length > firstSrcLen * 2 + 25)) {
-                    return distributeSegments(sents, sentItems)
-                }
-            }
-            return bracketOut
-        }
-
-        val out = LinkedHashMap<Int, String>()
-        val lines = text.split("\n")
-        for (line in lines) {
-            val m = lineRe.find(line) ?: altLineRe.find(line) ?: continue
-            val idx = m.groupValues[1].toIntOrNull() ?: continue
-            val txt = cleanCueSlice(m.groupValues[2], cutAtBlankLine = false)
-            if (idx in validIds && txt.isNotEmpty()) {
-                out[idx] = txt
-            }
-        }
-        if (out.isEmpty()) {
-            val plain = lines.map { it.trim() }.filter { it.isNotEmpty() }
-            if (plain.size == sentItems.size) {
-                for (i in sentItems.indices) {
-                    out[sentItems[i].first] = plain[i]
-                }
-            }
-        }
-        return out
     }
 
     fun shutdown() {
