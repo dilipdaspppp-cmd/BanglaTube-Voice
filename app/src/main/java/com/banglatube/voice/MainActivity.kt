@@ -781,6 +781,15 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "  window.__btvVolAnim = null;\n" +
             "  window.__btvTracksByVid = {};\n" +
             "  window.__btvRawCache = {};\n" +
+            "  function getMainVideo(){\n" +
+            "    var v = document.querySelector('#movie_player video, video.html5-main-video');\n" +
+            "    if (v) return v;\n" +
+            "    var all = document.querySelectorAll('video');\n" +
+            "    for (var i = 0; i < all.length; i++) {\n" +
+            "      if (all[i] && all[i].duration && all[i].duration > 0) return all[i];\n" +
+            "    }\n" +
+            "    return all.length ? all[0] : null;\n" +
+            "  }\n" +
             "  window.__btvSetCcSize = function(px){\n" +
             "    window.__btvCcSize = px;\n" +
             "    var css = '.ytp-caption-window-container, .ytp-caption-window-container *, .caption-window, .caption-window *, .ytp-caption-segment, .captions-text, .captions-text *, .caption-visual-line, ytm-caption-window-container, ytm-caption-window-container *, .ytm-caption-window-container, .ytm-caption-window-container * { font-size: ' + px + 'px !important; line-height: 1.12 !important; } ' +\n" +
@@ -995,13 +1004,13 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "    }, 3500);\n" +
             "  };\n" +
             "  function applyVolNow(v){\n" +
-            "    var vidEl = document.querySelector('video');\n" +
+            "    var vidEl = getMainVideo();\n" +
             "    if (vidEl) { try { var cv = Math.max(0, Math.min(1, v)); vidEl.volume = cv; vidEl.muted = (cv <= 0.001); } catch(e){} }\n" +
             "  }\n" +
             "  window.__btvSetVolume = function(target){\n" +
             "    target = Math.max(0, Math.min(1, target));\n" +
             "    if (window.__btvVolAnim) { clearInterval(window.__btvVolAnim); window.__btvVolAnim = null; }\n" +
-            "    var vidEl = document.querySelector('video');\n" +
+            "    var vidEl = getMainVideo();\n" +
             "    var cur = vidEl ? (vidEl.muted ? 0.0 : vidEl.volume) : window.__btvDesiredVol;\n" +
             "    if (target <= cur + 0.02) {\n" +
             "      window.__btvDesiredVol = target;\n" +
@@ -1029,7 +1038,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "  };\n" +
             "  window.__btvSetRate = function(r){\n" +
             "    window.__btvDesiredRate = r;\n" +
-            "    var vidEl = document.querySelector('video');\n" +
+            "    var vidEl = getMainVideo();\n" +
             "    if (vidEl) { try { vidEl.playbackRate = Math.max(0.5, Math.min(1.5, r)); } catch(e){} }\n" +
             "  };\n" +
             "  setInterval(function(){\n" +
@@ -1055,7 +1064,7 @@ class MainActivity : Activity(), AudioCoordinator.Listener {
             "    } else {\n" +
             "      window.__btvWasAd = isAd;\n" +
             "    }\n" +
-            "    var vidEl = document.querySelector('video');\n" +
+            "    var vidEl = getMainVideo();\n" +
             "    if (vidEl && vid) {\n" +
             "      if (!isAd) {\n" +
             "        if (!window.__btvVolAnim && Math.abs(vidEl.volume - window.__btvDesiredVol) > 0.03) {\n" +
